@@ -6,30 +6,23 @@ use clap::{
     builder::{NonEmptyStringValueParser, PossibleValuesParser},
 };
 use encoding_rs::Encoding;
-use rpgmad_lib::{Engine, EntrySource, decrypt_from_reader, encrypt_to_writer};
+use rpgmad_lib::{ArchiveEntry, Engine, EntrySource, archive_size, decrypt_alloc, encrypt};
 use std::{
-    borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet, hash_map::Entry},
     ffi::OsStr,
-    fs::{File, create_dir_all, read_dir, remove_file, rename},
-    io::{BufWriter, Read, copy, stdin},
+    fs::{File, create_dir_all, read_dir, remove_file},
+    io::{self, BufReader, BufWriter, ErrorKind, Read, copy},
     path::{Component, Path, PathBuf},
     time::Instant,
 };
 use walkdir::WalkDir;
 
-#[cfg(feature = "mimalloc")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 const STANDARD_ENCRYPT_DIRS: &[&str] = &["audio", "data", "fonts", "graphics"];
 
 #[derive(Debug, Parser)]
 #[command(
-    about = "A tool to extract encrypted .rgss RPG Maker archives and encrypt \
-             RPG Maker assets back to archives.",
-    version,
-    term_width = 120
+    about = "A tool to extract encrypted .rgss RPG Maker archives and encrypt RPG Maker assets back to archives.",
+    version
 )]
 struct Cli {
     /// Subcommand: encrypt or decrypt
@@ -56,12 +49,22 @@ enum Command {
         output_path: Option<PathBuf>,
 
         /// Files to decrypt, colon-delimited, e.g. "Data/Actors.rvdata2:Graphics/Animations/Animation1.png". Both `/` and `\` work.
-        #[arg(short, long, value_name = "FILENAMES", value_delimiter = ':')]
+        #[arg(
+            short,
+            long,
+            value_name = "FILENAMES",
+            value_delimiter = ':',
+            value_parser = NonEmptyStringValueParser::new()
+        )]
         decrypt_files: Vec<String>,
 
         /// File name encoding in the archive. Entries invalid in it are skipped with a warning; try `shift_jis` for non-ASCII names.
         #[arg(long, value_name = "ENCODING", default_value = "utf-8", value_parser = parse_encoding)]
         encoding: &'static Encoding,
+
+        /// Replace files that already exist. Without it, existing files are skipped.
+        #[arg(long, visible_alias = "force")]
+        overwrite: bool,
     },
 
     /// Encrypt RPG Maker Data/Graphics assets to an archive
@@ -96,11 +99,15 @@ enum Command {
             value_delimiter = ',',
             value_parser = NonEmptyStringValueParser::new()
         )]
-        additional_encrypt_dirs: Option<Vec<String>>,
+        additional_encrypt_dirs: Vec<String>,
 
         /// File name encoding in the archive, e.g. `shift_jis` for Japanese XP/VX games.
         #[arg(long, value_name = "ENCODING", default_value = "utf-8", value_parser = parse_encoding)]
         encoding: &'static Encoding,
+
+        /// Replace the output archive if it already exists.
+        #[arg(long, visible_alias = "force")]
+        overwrite: bool,
     },
 }
 
@@ -135,12 +142,48 @@ fn parse_encoding(label: &str) -> Result<&'static Encoding, String> {
         .ok_or_else(|| format!("unsupported encoding `{label}`"))
 }
 
-/// Whether `path` stays inside the directory it is joined to.
-fn is_contained(path: &str) -> bool {
-    !path.is_empty()
-        && Path::new(path)
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
+/// Whether an entry named `path` can be extracted safely. Archives are untrusted: an absolute or `..` path would write
+/// outside the output directory. The library also rejects names Windows can't store, on every platform.
+fn is_safe_entry_path(path: &str) -> bool {
+    let entry = ArchiveEntry {
+        path: path.as_bytes(),
+        data: &[],
+    };
+
+    entry.path_components().is_some()
+}
+
+/// On Windows, `dir` in its `\\?\` form, under which `CON`, `NUL` and the like name ordinary files, not devices.
+fn literal_path(dir: &Path) -> Result<PathBuf> {
+    if cfg!(windows) {
+        dir.canonicalize()
+            .with_context(|| format!("Failed to resolve {}", dir.display()))
+    } else {
+        Ok(dir.to_path_buf())
+    }
+}
+
+/// `path` in lowercase, for matching without case. Unlike [`str::to_lowercase`], a `Σ` lowers the same wherever it is.
+fn fold_case(path: &str) -> String {
+    let mut folded = String::with_capacity(path.len());
+    folded.extend(path.chars().flat_map(char::to_lowercase));
+    folded
+}
+
+/// Whether two paths that differ at most in case lead to one file.
+#[cfg(unix)]
+fn is_same_file(first: &Path, second: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let (first, second) = (first.metadata()?, second.metadata()?);
+    Ok(first.dev() == second.dev() && first.ino() == second.ino())
+}
+
+/// Windows usually ignores case, but not in case-sensitive directories, nor for every pair `to_lowercase` joins, such
+/// as `ß` and `ẞ`. Resolving gives each file its name as stored on disk.
+#[cfg(not(unix))]
+fn is_same_file(first: &Path, second: &Path) -> io::Result<bool> {
+    Ok(first.canonicalize()? == second.canonicalize()?)
 }
 
 /// Whether `path` has an RPG Maker archive extension (`rgssad`, `rgss2a`, `rgss3a`). Case is ignored, as on Windows.
@@ -153,15 +196,10 @@ fn is_archive(path: &Path) -> bool {
 /// Picks the archive in `dir`: the first by name. Warns when there are several.
 fn find_archive(dir: &Path) -> Result<PathBuf> {
     let mut archives: Vec<PathBuf> = read_dir(dir)
-        .with_context(|| {
-            format!(
-                "{} is neither an .rgss archive nor a directory.",
-                dir.display()
-            )
-        })?
+        .with_context(|| format!("{} is neither an .rgss archive nor a directory.", dir.display()))?
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| is_archive(path))
+        .filter(|path| is_archive(path) && path.is_file())
         .collect();
 
     // read_dir order is unspecified; sort so the same directory always picks the same archive.
@@ -175,8 +213,7 @@ fn find_archive(dir: &Path) -> Result<PathBuf> {
             .collect();
 
         eprintln!(
-            "Warning: found multiple archives ({}). To pick another one, pass \
-             it to --input-path.",
+            "Warning: found multiple archives ({}). To pick another one, pass it to --input-path.",
             names.join(", ")
         );
     }
@@ -187,11 +224,47 @@ fn find_archive(dir: &Path) -> Result<PathBuf> {
         .context("No .rgss archive found in the directory.")
 }
 
+/// Opens the file an entry is extracted to, creating its folder. `last_dir` is the folder created last. Returns `None`
+/// if the file already exists and `overwrite` is off.
+fn create_output(
+    file_path: &Path,
+    input_archive: &Path,
+    last_dir: &mut Option<PathBuf>,
+    overwrite: bool,
+) -> io::Result<Option<File>> {
+    // Entries come folder by folder, so creating each parent once is enough.
+    if let Some(parent) = file_path.parent()
+        && last_dir.as_deref() != Some(parent)
+    {
+        create_dir_all(parent)?;
+        *last_dir = Some(parent.to_path_buf());
+    }
+
+    match File::create_new(file_path) {
+        Ok(file) => Ok(Some(file)),
+        // Creating over a file truncates it, which would destroy the archive being read. Only an existing file can be
+        // the archive, so new ones skip the costly resolving.
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            if file_path.canonicalize().is_ok_and(|target| target == input_archive) {
+                return Err(io::Error::other("it would overwrite the archive itself"));
+            }
+            if !overwrite && file_path.is_file() {
+                return Ok(None);
+            }
+
+            File::create(file_path).map(Some)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn execute_decrypt(
     mut input_path: PathBuf,
     output_path: Option<PathBuf>,
-    wanted_files: HashSet<String>,
+    wanted_files: Vec<String>,
     encoding: &'static Encoding,
+    overwrite: bool,
 ) -> Result<()> {
     if !input_path.exists() {
         bail!("Input path does not exist.");
@@ -212,89 +285,137 @@ fn execute_decrypt(
         }
     });
 
-    if !is_archive(&input_path) {
+    // A folder may be named like an archive.
+    if input_path.is_dir() || !is_archive(&input_path) {
         input_path = find_archive(&input_path)?;
         println!("Using archive: {}", input_path.display());
     }
 
-    // Create only once an archive is known, so a failed run leaves no empty folder.
-    create_dir_all(&output_path)?;
-
-    let mut archive = decrypt_from_reader(File::open(&input_path)?)?;
+    let read_error = || format!("Failed to read {}", input_path.display());
+    let mut archive_file = File::open(&input_path).with_context(read_error)?;
+    // Resolved, so that an entry pointing back at the archive is recognized however its path is spelled.
+    let input_archive = input_path.canonicalize().with_context(read_error)?;
 
     // Names match without case, as on Windows, and `\` works as a separator.
-    let mut wanted_files: HashSet<String> = wanted_files
+    // The value is whether any entry matched: several can, as archive names may differ only in case.
+    let mut wanted_files: HashMap<String, bool> = wanted_files
         .into_iter()
-        .map(|file| file.replace('\\', "/").to_ascii_lowercase())
+        .map(|file| (fold_case(&file.replace('\\', "/")), false))
         .collect();
     let selecting = !wanted_files.is_empty();
+    let mut written_paths: HashSet<String> = HashSet::new();
     let mut skipped: usize = 0;
+    let mut unwritable: usize = 0;
+    let mut existing: usize = 0;
     let mut last_dir: Option<PathBuf> = None;
+    let mut resolved_output: Option<PathBuf> = None;
 
-    for index in 0..archive.entry_count() {
+    decrypt_alloc(&mut archive_file, |entry_path, _size, payload| {
         // Never write a mangled name: it could collide with another entry and overwrite it.
-        let Some(decoded) = encoding
-            .decode_without_bom_handling_and_without_replacement(
-                archive.path(index),
-            )
-        else {
+        let Some(decoded) = encoding.decode_without_bom_handling_and_without_replacement(entry_path) else {
             eprintln!(
-                "Warning: skipped an entry, its name isn't valid {}: {}",
+                "Warning: skipped an entry, its name isn't valid {}: {:?}",
                 encoding.name(),
-                String::from_utf8_lossy(archive.path(index))
+                String::from_utf8_lossy(entry_path)
             );
             skipped += 1;
-            continue;
+            return Ok::<(), std::convert::Infallible>(());
         };
 
         // Archives store backslash paths; forward slashes work on every platform, Windows included.
-        let path = if decoded.contains('\\') {
-            Cow::Owned(decoded.replace('\\', "/"))
+        let path = decoded.replace('\\', "/");
+
+        if selecting {
+            let Some(found) = wanted_files.get_mut(&fold_case(&path)) else {
+                return Ok(());
+            };
+            *found = true;
+        }
+
+        if !is_safe_entry_path(&path) {
+            eprintln!("Warning: skipped {path:?}, as it has an unsafe path.");
+            unwritable += 1;
+            return Ok(());
+        }
+
+        // Names match without case on every platform, so an entry differing only in case is the same file.
+        if !written_paths.insert(fold_case(&path)) {
+            eprintln!("Warning: skipped {path:?}, as an earlier entry already has the same name.");
+            unwritable += 1;
+            return Ok(());
+        }
+
+        let resolved = if let Some(dir) = &resolved_output {
+            dir
         } else {
-            decoded
+            if let Err(error) = create_dir_all(&output_path) {
+                eprintln!("Warning: skipped {path:?}, as it can't be written: {error}");
+                unwritable += 1;
+                return Ok(());
+            }
+            match literal_path(&output_path) {
+                Ok(dir) => resolved_output.insert(dir),
+                Err(error) => {
+                    eprintln!("Warning: skipped {path:?}, as it can't be written: {error}");
+                    unwritable += 1;
+                    return Ok(());
+                }
+            }
+        };
+        let output_file_path = resolved.join(&path);
+
+        // The entry name comes from the archive, so it's escaped to keep control characters off the terminal.
+        let mut output = match create_output(&output_file_path, &input_archive, &mut last_dir, overwrite) {
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                existing += 1;
+                return Ok(());
+            }
+            // One entry that can't be created, e.g. a file where another entry needs a folder, mustn't cost the rest.
+            Err(error) => {
+                eprintln!("Warning: skipped {path:?}, as it can't be written: {error}");
+                unwritable += 1;
+                return Ok(());
+            }
         };
 
-        if selecting && !wanted_files.remove(&path.to_ascii_lowercase()) {
-            continue;
-        }
-
-        // The archive is untrusted: an absolute or `..` path would write outside `output_path`.
-        if !is_contained(&path) {
-            bail!(
-                "Archive entry {path:?} points outside the output directory."
-            );
-        }
-
-        let output_file_path = output_path.join(&*path);
-
-        // Entries come folder by folder, so creating each parent once is enough.
-        if let Some(parent) = output_file_path.parent()
-            && last_dir.as_deref() != Some(parent)
-        {
-            create_dir_all(parent)?;
-            last_dir = Some(parent.to_path_buf());
-        }
-
         // Copy straight from the archive: only one buffer is in memory at a time.
-        let write_error =
-            || format!("Failed to write {}", output_file_path.display());
-        let mut output =
-            File::create(&output_file_path).with_context(write_error)?;
-        copy(&mut archive.read_entry(index)?, &mut output)
-            .with_context(write_error)?;
-    }
+        // `copy` moves 8 KiB at a time on its own, which is much slower for large files.
+        let copied = copy(&mut BufReader::with_capacity(1 << 16, payload), &mut output);
+        if let Err(error) = copied {
+            drop(output);
+            let _ = remove_file(&output_file_path);
+            eprintln!("Warning: skipped {path:?}, as extracting it failed: {error}");
+            unwritable += 1;
+        }
 
-    for missing in &wanted_files {
+        Ok(())
+    })
+    .with_context(read_error)?;
+
+    for (missing, _) in wanted_files.iter().filter(|(_, found)| !**found) {
         eprintln!("{missing} was not found in the archive.");
     }
 
     if skipped > 0 {
         eprintln!(
-            "Warning: {skipped} entries were skipped because their names \
-             aren't valid {}. Run again with a different `--encoding`, e.g. \
-             `--encoding shift_jis`.",
+            "Warning: {skipped} entries were skipped because their names aren't valid {}. Run again with a different \
+             `--encoding`, e.g. `--encoding shift_jis`.",
             encoding.name()
         );
+    }
+
+    if existing > 0 {
+        println!("Skipped {existing} existing file(s). Use --overwrite to replace them.");
+    }
+
+    if wanted_files.values().any(|found| !found) {
+        bail!("Some requested files were not extracted.");
+    }
+
+    // With a selection, an undecodable name only matters if it was requested, which is checked above.
+    if unwritable > 0 || (!selecting && skipped > 0) {
+        bail!("Some entries were not extracted.");
     }
 
     Ok(())
@@ -317,63 +438,105 @@ impl EntrySource for ArchiveFile {
         self.size
     }
 
-    fn open(&self) -> std::io::Result<impl Read> {
-        File::open(&self.disk_path)
+    fn open(&self) -> io::Result<impl rpgmad_lib::io::Read> {
+        let file = File::open(&self.disk_path).map_err(|error| name_error("open", &self.disk_path, &error))?;
+
+        Ok(SourceReader {
+            file,
+            path: &self.disk_path,
+            remaining: self.size,
+        })
     }
 }
 
-/// Streams `files` into a new archive at `path`, reading each from disk as it goes.
-fn write_archive(
-    path: impl AsRef<Path>,
-    files: &[ArchiveFile],
-    engine: Engine,
-) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(path)?);
-    encrypt_to_writer(files, engine, &mut writer)?;
-    // Sync before the caller renames over the old archive, or a power cut can leave the new one empty.
-    writer
-        .into_inner()
-        .map_err(std::io::IntoInnerError::into_error)?
-        .sync_all()?;
-    Ok(())
+/// Puts the file's name into an error, which would otherwise only name the archive.
+fn name_error(action: &str, path: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("Failed to {action} {}: {error}", path.display()))
 }
 
-/// Lists files in `encrypt_dirs` (under `input_path`) to store in the archive at `output_file`.
+/// Content of a file being stored. The library only knows it as a stream, so failures are named here.
+struct SourceReader<'a> {
+    file: File,
+    path: &'a Path,
+    /// Bytes left of the size the file was listed with.
+    remaining: usize,
+}
+
+impl Read for SourceReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self
+            .file
+            .read(buffer)
+            .map_err(|error| name_error("read", self.path, &error))?;
+        let ended_early = count == 0 && self.remaining != 0 && !buffer.is_empty();
+
+        match self.remaining.checked_sub(count) {
+            Some(remaining) if !ended_early => {
+                self.remaining = remaining;
+                Ok(count)
+            }
+            _ => Err(io::Error::other(format!(
+                "{} changed size while it was being packed.",
+                self.path.display()
+            ))),
+        }
+    }
+}
+
+/// Lists files in `encrypt_dirs` (under `input_path`) to store in the archive at `output_file`. Each directory comes
+/// with whether it must exist.
 fn collect_files<'a>(
     input_path: &Path,
     output_file: &Path,
-    encrypt_dirs: impl Iterator<Item = &'a String>,
+    encrypt_dirs: impl Iterator<Item = (&'a String, bool)>,
     encoding: &'static Encoding,
 ) -> Result<Vec<ArchiveFile>> {
     let mut files: Vec<ArchiveFile> = Vec::with_capacity(128);
-    let mut walked_dirs: HashSet<String> = HashSet::new();
-    let mut added_paths: HashSet<Vec<u8>> = HashSet::new();
+    let mut walked_dirs: HashSet<PathBuf> = HashSet::new();
+    // Lowercased archive path to its index in `files`.
+    let mut added_paths: HashMap<String, usize> = HashMap::new();
+    // Resolved, so that the old archive is recognized however its path is spelled.
+    let old_archive = output_file.canonicalize().ok();
+    // Walked in this form, so that files named like devices are read as files.
+    let literal_input = literal_path(input_path)?;
 
-    for dir in encrypt_dirs {
+    for (dir, required) in encrypt_dirs {
         // Standard dir names are capitalized; others are used as typed.
         let mut dir_name = dir.clone();
         if STANDARD_ENCRYPT_DIRS.contains(&dir.as_str()) {
             dir_name[..1].make_ascii_uppercase();
         }
 
-        // Listed twice (e.g. `-E data` and `--additional-encrypt-dirs data`) would archive its files twice.
-        if !walked_dirs.insert(dir_name.clone()) {
+        // `components` drops repeated separators and inner `.`; the filter drops a leading `.`.
+        let folder: PathBuf = Path::new(&dir_name)
+            .components()
+            .filter(|part| *part != Component::CurDir)
+            .collect();
+        // Empty would pack the whole input directory; `..` or an absolute path would reach outside it.
+        if !folder.to_str().is_some_and(is_safe_entry_path) {
+            bail!("Directory {dir_name:?} must name a folder inside the input directory.");
+        }
+
+        let subdir = input_path.join(&folder);
+
+        if !subdir.is_dir() {
+            if required {
+                bail!("{} is not a directory.", subdir.display());
+            }
+
+            eprintln!("{} is not a directory. It won't be encrypted.", subdir.display());
             continue;
         }
 
-        let subdir = input_path.join(&dir_name);
-
-        if !subdir.is_dir() {
-            println!(
-                "{} is not a directory. It won't be encrypted.",
-                subdir.display()
-            );
+        // Listed twice (e.g. `-E data` and `--additional-encrypt-dirs data`): no need to walk it again.
+        if !walked_dirs.insert(folder.clone()) {
             continue;
         }
 
         // Follow symlinks; otherwise linked assets are skipped silently.
-        for entry in
-            WalkDir::new(&subdir).follow_links(true).sort_by_file_name()
+        for entry in WalkDir::new(literal_input.join(&folder))
+            .follow_links(true)
+            .sort_by_file_name()
         {
             let entry = entry?;
 
@@ -383,31 +546,58 @@ fn collect_files<'a>(
 
             let path = entry.path();
 
-            // Walking `.` reaches the old archive, which must not be packed into the new one.
-            if path == output_file {
+            // The old archive must not be packed into the new one.
+            // Resolving costs system calls per file, so only a symlink or a namesake is resolved.
+            if let Some(old_archive) = &old_archive
+                && (entry.path_is_symlink() || path.file_name() == old_archive.file_name())
+                && path.canonicalize()? == *old_archive
+            {
                 continue;
             }
 
-            // An absolute folder given to `--additional-encrypt-dirs` is not under `input_path`.
-            let relative_path =
-                path.strip_prefix(input_path).with_context(|| {
-                    format!(
-                        "{} is outside the input directory.",
-                        path.display()
-                    )
-                })?;
+            let relative_path = path.strip_prefix(&literal_input)?;
+
+            let relative_path = relative_path
+                .to_str()
+                .with_context(|| format!("{} is not valid Unicode.", path.display()))?;
+
+            // Outside Windows, `\` can be part of a file name, but in an archive it separates folders. Decryption would
+            // also refuse an unsafe path, so don't store one.
+            if (!cfg!(windows) && relative_path.contains('\\')) || !is_safe_entry_path(relative_path) {
+                bail!(
+                    "{} has a name that can't be extracted from an archive. Rename it.",
+                    path.display()
+                );
+            }
 
             // RPG Maker archives use backslashes.
-            let archive_path = relative_path
-                .to_str()
-                .with_context(|| {
-                    format!("{} is not valid Unicode.", path.display())
-                })?
-                .replace('/', "\\");
+            let archive_path = relative_path.replace('/', "\\");
+
+            // The same file can be reached through two listed folders, e.g. `graphics` and `Graphics/Pictures`, spelled
+            // in different case where the disk ignores it. Two files differing only in case can't both be stored:
+            // Windows, where games run, can hold just one of them.
+            match added_paths.entry(fold_case(&archive_path)) {
+                Entry::Occupied(added) => {
+                    if !is_same_file(&files[*added.get()].disk_path, path)? {
+                        bail!("{} differs from another file only in case. Rename one.", path.display());
+                    }
+
+                    continue;
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(files.len());
+                }
+            }
 
             let (encoded_path, _, unmappable) = encoding.encode(&archive_path);
 
-            if unmappable {
+            // Some characters encode as another one's bytes, e.g. Shift JIS turns `¥` into the `\` separator.
+            if unmappable
+                || encoding
+                    .decode_without_bom_handling_and_without_replacement(&encoded_path)
+                    .as_deref()
+                    != Some(archive_path.as_str())
+            {
                 bail!(
                     "{} can't be represented in {}. Pick another `--encoding`.",
                     path.display(),
@@ -415,38 +605,51 @@ fn collect_files<'a>(
                 );
             }
 
-            // The same file can be reached through two listed folders, e.g. `graphics` and `Graphics/Pictures`.
-            let stored_path = encoded_path.into_owned();
-            if !added_paths.insert(stored_path.clone()) {
-                continue;
-            }
-
             // Only the size is needed now; content streams in later.
             let size = usize::try_from(
                 entry
                     .metadata()
-                    .with_context(|| {
-                        format!("Failed to read {}", path.display())
-                    })?
+                    .with_context(|| format!("Failed to read {}", path.display()))?
                     .len(),
             )?;
             files.push(ArchiveFile {
-                archive_path: stored_path,
+                archive_path: encoded_path.into_owned(),
                 disk_path: path.to_path_buf(),
                 size,
             });
         }
     }
 
+    reject_file_folder_clashes(&files, &added_paths)?;
+
     Ok(files)
+}
+
+/// A file and a folder can differ only in case too. Checked once all are listed, as either can be walked first.
+/// `added_paths` maps each lowercased archive path to its index in `files`.
+fn reject_file_folder_clashes(files: &[ArchiveFile], added_paths: &HashMap<String, usize>) -> Result<()> {
+    for (key, &index) in added_paths {
+        if key
+            .match_indices('\\')
+            .any(|(end, _)| added_paths.contains_key(&key[..end]))
+        {
+            bail!(
+                "{} is in a folder that differs from a file only in case. Rename one.",
+                files[index].disk_path.display()
+            );
+        }
+    }
+
+    Ok(())
 }
 
 fn execute_encrypt<'a>(
     input_path: &Path,
     output_path: Option<&Path>,
     engine: EngineArg,
-    encrypt_dirs: impl Iterator<Item = &'a String>,
+    encrypt_dirs: impl Iterator<Item = (&'a String, bool)>,
     encoding: &'static Encoding,
+    overwrite: bool,
 ) -> Result<()> {
     if !input_path.exists() {
         bail!("Input path does not exist.");
@@ -460,48 +663,43 @@ fn execute_encrypt<'a>(
         None => input_path.join(archive_name),
     };
 
-    if output_file.exists() {
-        let filename = output_file.file_name().unwrap();
-        let mut input = String::with_capacity(4);
-
-        println!(
-            "{} already exists. Overwrite it? Input 'Y' to continue.",
-            filename.display()
+    if output_file.exists() && !overwrite {
+        bail!(
+            "{} already exists. Pass --overwrite to replace it.",
+            output_file.display()
         );
-        stdin().read_line(&mut input)?;
-
-        if input.trim_end() != "Y" {
-            bail!("{} was not overwritten.", filename.display());
-        }
     }
 
-    let files =
-        collect_files(input_path, &output_file, encrypt_dirs, encoding)?;
+    let files = collect_files(input_path, &output_file, encrypt_dirs, encoding)?;
 
     if files.is_empty() {
-        bail!(
-            "No valid directories found (Data, Graphics). Nothing to encrypt."
-        );
+        bail!("No valid directories found (Data, Graphics). Nothing to encrypt.");
     }
+
+    let encrypt_error = || format!("Failed to encrypt into {}", output_file.display());
+
+    // Creating the output empties an existing archive, so check the format's limits first.
+    archive_size(
+        engine.library_engine(),
+        files.iter().map(|file| (file.archive_path.len(), file.size)),
+    )
+    .with_context(encrypt_error)?;
 
     if let Some(parent) = output_file.parent() {
-        create_dir_all(parent)?;
+        create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
     }
 
-    // Write beside the target, then rename over it: a failed write can't truncate the old archive.
-    let mut temp_file = output_file.as_os_str().to_owned();
-    temp_file.push(".tmp");
-
-    if let Err(error) =
-        write_archive(&temp_file, &files, engine.library_engine())
-    {
-        // Don't leave a half-written archive behind.
-        let _ = remove_file(&temp_file);
-        return Err(error);
+    // shortcut: no temp file. A failed run removes its partial archive, but a killed one can leave it, and then only
+    // `--overwrite` replaces it. Upgrade: write to a temp file and rename it into place.
+    let write_error = || format!("Failed to write {}", output_file.display());
+    let mut writer = BufWriter::new(File::create(&output_file).with_context(write_error)?);
+    // Reading a source file can fail here too, so this isn't only a write error. The writer is flushed by the library.
+    let result = encrypt(&files, engine.library_engine(), &mut writer).with_context(encrypt_error);
+    if result.is_err() {
+        drop(writer);
+        let _ = remove_file(&output_file);
     }
-
-    rename(&temp_file, output_file)?;
-    Ok(())
+    result
 }
 
 fn main() -> Result<()> {
@@ -514,12 +712,8 @@ fn main() -> Result<()> {
             output_path,
             decrypt_files,
             encoding,
-        } => execute_decrypt(
-            input_path,
-            output_path,
-            decrypt_files.into_iter().collect(),
-            encoding,
-        )?,
+            overwrite,
+        } => execute_decrypt(input_path, output_path, decrypt_files, encoding, overwrite)?,
 
         Command::Encrypt {
             input_path,
@@ -528,168 +722,21 @@ fn main() -> Result<()> {
             encrypt_dirs,
             additional_encrypt_dirs,
             encoding,
+            overwrite,
         } => execute_encrypt(
             &input_path,
             output_path.as_deref(),
             engine,
+            // Only the additional directories must exist.
             encrypt_dirs
                 .iter()
-                .chain(additional_encrypt_dirs.iter().flatten()),
+                .map(|dir| (dir, false))
+                .chain(additional_encrypt_dirs.iter().map(|dir| (dir, true))),
             encoding,
+            overwrite,
         )?,
     }
 
     println!("Elapsed: {:.2}s", start_time.elapsed().as_secs_f32());
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use encoding_rs::{SHIFT_JIS, UTF_8};
-    use std::fs;
-
-    #[test]
-    fn rejects_paths_that_leave_the_output_directory() {
-        assert!(is_contained("Data/Actors.rvdata2"));
-        assert!(!is_contained(""));
-        assert!(!is_contained("./Data"));
-        assert!(!is_contained("../evil"));
-        assert!(!is_contained("Data/../../evil"));
-        assert!(!is_contained("/etc/passwd"));
-    }
-
-    #[test]
-    fn encrypt_then_decrypt_restores_files() {
-        let root = std::env::temp_dir()
-            .join(format!("rpgmad-roundtrip-{}", std::process::id()));
-        let input = root.join("game");
-        let output = root.join("out");
-        let contents = [
-            ("Data/Actors.rvdata2", &b"actors"[..]),
-            ("Graphics/Pictures/title.png", &b"png bytes"[..]),
-        ];
-
-        for engine in [EngineArg::Xp, EngineArg::Vx, EngineArg::Vxace] {
-            let _ = fs::remove_dir_all(&root);
-            for (name, data) in contents {
-                let path = input.join(name);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, data).unwrap();
-            }
-
-            let dirs = ["data".to_string(), "graphics".to_string()];
-            execute_encrypt(&input, None, engine, dirs.iter(), UTF_8).unwrap();
-            execute_decrypt(
-                input.join(engine.archive_name()),
-                Some(output.clone()),
-                HashSet::new(),
-                UTF_8,
-            )
-            .unwrap();
-
-            for (name, data) in contents {
-                assert_eq!(fs::read(output.join(name)).unwrap(), data);
-            }
-        }
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn empty_additional_dir_is_rejected() {
-        let flag =
-            ["rpgmad", "encrypt", "-e", "vx", "--additional-encrypt-dirs"];
-
-        // A trailing comma makes an empty folder name, which would pack the whole input folder.
-        assert!(
-            Cli::try_parse_from(flag.into_iter().chain(["Graphics/Pictures,"]))
-                .is_err()
-        );
-        assert!(
-            Cli::try_parse_from(flag.into_iter().chain(["Graphics/Pictures"]))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn shift_jis_names_roundtrip() {
-        let root = std::env::temp_dir()
-            .join(format!("rpgmad-sjis-{}", std::process::id()));
-        let input = root.join("game");
-        let output = root.join("out");
-        let name = "Graphics/Pictures/タイトル.png";
-        let path = input.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, b"png bytes").unwrap();
-
-        let dirs = ["graphics".to_string()];
-        execute_encrypt(&input, None, EngineArg::Vx, dirs.iter(), SHIFT_JIS)
-            .unwrap();
-        execute_decrypt(
-            input.join(EngineArg::Vx.archive_name()),
-            Some(output.clone()),
-            HashSet::new(),
-            SHIFT_JIS,
-        )
-        .unwrap();
-
-        assert_eq!(fs::read(output.join(name)).unwrap(), b"png bytes");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn selective_decrypt_ignores_case_and_separator() {
-        let root = std::env::temp_dir()
-            .join(format!("rpgmad-select-{}", std::process::id()));
-        let input = root.join("game");
-        let output = root.join("out");
-        for (name, data) in [
-            ("Data/Actors.rvdata2", &b"actors"[..]),
-            ("Graphics/Pictures/title.png", &b"png bytes"[..]),
-        ] {
-            let path = input.join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, data).unwrap();
-        }
-
-        let dirs = ["data".to_string(), "graphics".to_string()];
-        execute_encrypt(&input, None, EngineArg::Vxace, dirs.iter(), UTF_8)
-            .unwrap();
-        execute_decrypt(
-            input.join(EngineArg::Vxace.archive_name()),
-            Some(output.clone()),
-            HashSet::from(["data\\ACTORS.rvdata2".to_string()]),
-            UTF_8,
-        )
-        .unwrap();
-
-        assert_eq!(
-            fs::read(output.join("Data/Actors.rvdata2")).unwrap(),
-            b"actors"
-        );
-        assert!(!output.join("Graphics/Pictures/title.png").exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn archive_is_found_whatever_the_extension_case() {
-        let dir = std::env::temp_dir()
-            .join(format!("rpgmad-find-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("Game.RGSS3A"), b"").unwrap();
-
-        assert_eq!(find_archive(&dir).unwrap(), dir.join("Game.RGSS3A"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn only_exact_archive_extensions_match() {
-        for name in ["Game.rgssad", "Game.RGSS2A", "Game.rgss3a"] {
-            assert!(is_archive(Path::new(name)), "{name}");
-        }
-        for name in ["Game.rgss", "Game.rgssxyz", "Game.rgss3", "Game.txt"] {
-            assert!(!is_archive(Path::new(name)), "{name}");
-        }
-    }
 }

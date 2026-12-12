@@ -1,6 +1,6 @@
 # rpgm-archive-decrypter
 
-`rpgm-archive-decrypter` extracts and creates encrypted archives of RPG Maker XP/VX/VXAce game engines. Faster and lighter than RPG Maker Decrypter.
+`rpgm-archive-decrypter` extracts and creates encrypted archives of RPG Maker XP/VX/VXAce game engines. Faster and lighter than RPG Maker Decrypter. Built on [rpgmad-lib](..).
 
 ## Installation
 
@@ -53,7 +53,7 @@ Requires Rust 1.88 or newer.
 ```bash
 git clone https://github.com/RPG-Maker-Translation-Tools/rpgm-archive-decrypter
 cd rpgm-archive-decrypter
-cargo build --release
+cargo build --release -p rpgmad
 ```
 
 The binary is `target/release/rpgmad` (`rpgmad.exe` on Windows).

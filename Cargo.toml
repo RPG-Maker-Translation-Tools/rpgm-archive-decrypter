@@ -1,21 +1,75 @@
 [package]
-name = "rpgmad"
-version = "8.0.0"
+name = "rpgmad-lib"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rpgmad-lib"
+license.workspace = true
+keywords = ["rpgmaker", "rgss", "archive", "decrypt", "encrypt"]
+categories = ["encoding", "game-development"]
+exclude = [
+    "/.cargo",
+    "/.github",
+    "/.gitignore",
+    "/.gitattributes",
+    "/tests",
+    "/docs",
+    "/CHANGELOG.md",
+    "/rustfmt.toml",
+]
+
+[workspace]
+members = [".", "capi", "cli", "fuzz", "python", "wasm"]
+resolver = "3"
+
+[workspace.package]
+version = "8.1.0"
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.85.0"
+authors = ["savannstm <savannstm@gmail.com>"]
+description = "Library for decrypting/encrypting RPG Maker `rgss` archives."
 license = "WTFPL"
-description = "Command-line tool for decrypting and encrypting RPG Maker `rgss` archives."
 repository = "https://github.com/RPG-Maker-Translation-Tools/rpgm-archive-decrypter"
+homepage = "https://crates.io/crates/rpgmad-lib"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+[features]
+default = ["std"]
+alloc = []
+std = ["alloc", "serde?/std"]
+serde = ["dep:serde"]
 
 [dependencies]
-anyhow = "1.0.105"
-clap = { version = "4.6.10", features = ["wrap_help", "derive"] }
+serde = { version = "1.0.230", default-features = false, features = [
+    "derive",
+], optional = true }
+
+[dev-dependencies]
 encoding_rs = "0.8.44"
-rpgmad-lib = { version = "8.0.0" }
-walkdir = "2.5.1"
+marshal-rs = "5.0.0"
+proptest = "1.12.0"
+serde_json = "1.0.157"
+
+[profile.dev]
+panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# Distributed C libraries: release with `-O2 -g` equivalents (`opt-level = 2`, full debug info).
+[profile.dist]
+inherits = "release"
+opt-level = 2
+debug = 2
 
 [profile.opt]
 inherits = "release"
@@ -31,3 +85,14 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.python-dev]
+inherits = "dev"
+panic = "unwind"
+
+[profile.python-dist]
+inherits = "release"
+panic = "unwind"
+
+[lints]
+workspace = true

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Repack a game archive</title>
+<label>Game archive <input disabled type="file" accept=".rgssad,.rgss2a,.rgss3a"></label>
+<select aria-label="Entry"></select>
+<button disabled>Download selected entry as a VX Ace archive</button>
+<output>Loading…</output>
+<script type="module">
+import init, { decryptArchive, encryptArchive, ArchiveEntry, Engine, isSafeEntryPath } from "../pkg/rpgmard_wasm.js";
+
+const picker = document.querySelector("input");
+const list = document.querySelector("select");
+const button = document.querySelector("button");
+const status = document.querySelector("output");
+let entries = [];
+await init();
+status.value = "Ready";
+picker.disabled = false;
+picker.onchange = async () => {
+    button.disabled = true;
+    list.replaceChildren();
+    for (const entry of entries) entry.free();
+    entries = [];
+    const file = picker.files[0];
+    if (!file) return;
+    try {
+        entries = decryptArchive(new Uint8Array(await file.arrayBuffer()));
+        const decoder = new TextDecoder();
+        for (const [index, entry] of entries.entries()) {
+            if (isSafeEntryPath(entry.path)) list.add(new Option(decoder.decode(entry.path), index));
+        }
+        button.disabled = !list.length;
+        status.value = list.length + " selectable entries";
+    } catch (error) {
+        status.value = String(error);
+    }
+};
+button.onclick = () => {
+    try {
+        const entry = entries[list.value];
+        // Encryption consumes its entries. Keep the original for later selections.
+        const bytes = encryptArchive([new ArchiveEntry(entry.path, entry.data)], Engine.Vxace);
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([bytes]));
+        link.download = "selection.rgss3a";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    } catch (error) {
+        status.value = String(error);
+    }
+};
+</script>
+</html>

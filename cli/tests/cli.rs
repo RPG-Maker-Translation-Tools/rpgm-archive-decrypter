@@ -123,6 +123,14 @@ fn every_engine_round_trips_game_files() {
 }
 
 #[test]
+fn rejects_unsupported_encodings() {
+    let workspace = Workspace::new("unsupported_encoding");
+    for label in ["bogus", "utf-16le"] {
+        workspace.fails(&["decrypt", "-i", "in", "--encoding", label], "unsupported encoding");
+    }
+}
+
+#[test]
 fn encrypt_packs_the_chosen_folders_once() {
     let workspace = Workspace::new("chosen_folders");
     workspace.write("Audio/a.ogg", b"audio");
@@ -419,6 +427,8 @@ fn encrypt_names_the_source_file_that_changed() {
     };
 
     let workspace = Workspace::new("changed_source");
+    // Packed first, so the file below has time to grow between being listed and being read.
+    workspace.write("Data/a_large", &vec![0; 16 << 20]);
     workspace.write("Data/changing", b"");
     let path = workspace.path("Data/changing");
     let stop = AtomicBool::new(false);

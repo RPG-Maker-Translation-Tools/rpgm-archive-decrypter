@@ -1,64 +1,107 @@
 # rpgm-archive-decrypter
 
-RPGM Archive Decrypter is a [RPG Maker Decrypter](https://github.com/uuksu/rpgmakerdecrypter) [rewrite in Rust](https://github.com/RPG-Maker-Translation-Tools/rpgm-archive-decrypter-lib).
+> [!IMPORTANT] **CLI was permanently moved to a [subdirectory](cli/).**
 
-It extracts and creates encrypted archives of RPG Maker XP/VX/VXAce game engines. Faster and lighter than RPG Maker Decrypter.
+**BLAZINGLY** 🔥 fast and tiny library for decrypting and encrypting RPG Maker XP/VX/VXAce `.rgssad`/`.rgss2a`/`.rgss3a` archives.
+
+A Rust rewrite of uuksu's [RPGMakerDecrypter](https://github.com/uuksu/RPGMakerDecrypter) that also implements encryption and supports `no_std`.
+
+Written in Rust 🦀🦀🦀: tiny, clean and performant.
+
+Used in my [rpgm-archive-decrypter](cli/) CLI tool and [RPGMTranslate](https://github.com/RPG-Maker-Translation-Tools/rpgmtranslate-qt).
+
+Ports:
+
+- [C API](capi/README.md) ([C17 example](capi/README.md#getting-started)).
+- [WASM](wasm/README.md) ([browser and Node.js examples](wasm/README.md#getting-started)).
+- [Python](python/README.md) ([Python 3.10 example](python/README.md#getting-started)).
 
 ## Installation
 
-Binaries are in **Releases**. They require **[x86-64-v2](https://en.wikipedia.org/wiki/X86-64#Microarchitecture_levels)** support.
+Requires Rust 1.85 or newer.
+
+```bash
+cargo add rpgmad-lib
+cargo add encoding_rs  # Decode archive paths in the extraction example.
+```
+
+For `no_std`, see [Features](#features).
 
 ## Usage
 
-Call `rpgmad -h` for help.
+### Extract an archive into a new directory
 
-### Decryption
+```rust no_run
+use rpgmad_lib::{decrypt_alloc, ArchiveEntry};
+use std::{fs::{self, OpenOptions}, io::{self, BufReader}, path::Path};
 
-Extract an archive beside it: `rpgmad decrypt -i C:/Game/Archive.rgssad`.
+let mut archive = BufReader::new(fs::File::open("Game.rgss3a").unwrap());
+// Choose the archive's encoding. Use SHIFT_JIS for archives that store Japanese names in Shift JIS.
+let encoding = encoding_rs::UTF_8;
+// Run from a directory that only you can write to. Refuse to reuse an existing extraction directory.
+let output_dir = Path::new("extracted");
+fs::create_dir(output_dir).unwrap();
+let output_dir = output_dir.canonicalize().unwrap();
 
-The file name can be omitted; the archive is found automatically: `rpgmad decrypt -i C:/Game`, or just `rpgmad decrypt` inside the game directory.
+decrypt_alloc(&mut archive, |name, _size, contents| -> io::Result<()> {
+    let Some(path) = encoding.decode_without_bom_handling_and_without_replacement(name) else {
+        eprintln!("Skipping entry: name does not match the selected encoding");
+        return Ok(());
+    };
+    let utf8_entry = ArchiveEntry { path: path.as_bytes(), data: &[] };
+    let Some(components) = utf8_entry.path_components() else {
+        eprintln!("Skipping entry: invalid archive path");
+        return Ok(());
+    };
 
-Use `-o` to extract elsewhere (created if missing), and `-d` to extract only some files: `rpgmad decrypt -d "Data/Actors.rvdata2:Graphics/Titles/Title.png"`.
-
-Extracting skips files that already exist unless `--overwrite` (or `--force`) is given. Entries that can't be written, such as those with an unsafe or unusable name, or whose name matches an earlier entry ignoring case, are skipped with a warning. `rpgmad` exits with an error if an entry is not extracted. With `-d`, only the requested files count.
-
-Recognized extensions: `rgssad`, `rgss2a`, `rgss3a`.
-
-If a directory contains several archives, `rpgmad` warns, lists them and uses the first by name; the one in use is always printed. Pass the archive path to `-i` to choose.
-
-#### File name encoding
-
-File names are read as UTF-8 by default. Entries with invalid UTF-8 names are skipped with a warning, never written under a mangled name. Archives made on Japanese systems usually need `--encoding shift_jis`. Any [WHATWG label](https://encoding.spec.whatwg.org/#names-and-labels) works, except UTF-16.
-
-### Encryption
-
-`rpgmad` encrypts the `Data` and `Graphics` directories into an archive by default. Change them with `--encrypt-dirs` (`audio`, `data`, `fonts`, `graphics`), and add other folders inside the input path, as relative paths, with `--additional-encrypt-dirs`. A folder added this way must exist.
-
-`--engine` (`xp`, `vx` or `vxace`) is required: it selects the archive format.
-
-For example: `rpgmad encrypt -i C:/Game -e vxace` writes `Game.rgss3a`. Inside the game directory, `rpgmad encrypt -e vxace` is enough.
-
-File names are stored as UTF-8 unless `--encoding` says otherwise, e.g. `--encoding shift_jis` for XP/VX games. A name the encoding cannot represent is an error, as is one Windows can't use, such as one containing `?` or ending in a dot, or two names differing only in case.
-
-`-o` takes an output archive path or an existing directory to put `Game.<ext>` into. The format limits archives to 4 GiB.
-
-If the archive already exists, `rpgmad` refuses to replace it unless `--overwrite` (or `--force`) is given.
-
-## GUI
-
-[rpgmdec](https://github.com/RPG-Maker-Translation-Tools/rpgmdec) provides the same functionality as `rpgmad` in a GUI.
-
-## Building
-
-You need Rust `1.88`.
-
-```bash
-git clone https://github.com/RPG-Maker-Translation-Tools/rpgm-archive-decrypter
-cd rpgm-archive-decrypter
-cargo build --release
+    let mut output_path = output_dir.to_path_buf();
+    for part in components {
+        output_path.push(std::str::from_utf8(part).unwrap());
+    }
+    let result = fs::create_dir_all(output_path.parent().unwrap())
+        .and_then(|()| OpenOptions::new().write(true).create_new(true).open(&output_path))
+        .and_then(|mut file| io::copy(contents, &mut file));
+    if let Err(error) = result {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            eprintln!("Skipping {}: {error}", output_path.display());
+        } else {
+            return Err(error);
+        }
+    }
+    Ok(())
+}).unwrap();
 ```
 
-The binary is `target/release/rpgmad` (`rpgmad.exe` on Windows).
+`path_components` rejects names Windows can't store, on every platform, including device names such as `NUL`. The example also skips undecodable names and existing destination files. Other I/O errors stop extraction and can leave partial output. Extraction into an existing directory also requires handling filesystem links. Decode names before splitting because a Shift JIS character can contain the same byte as a backslash.
+
+### Pack a tileset for VX Ace
+
+```rust no_run
+use rpgmad_lib::{encrypt, io, Engine, EntrySource};
+use std::fs::File;
+
+struct Tile { size: usize }
+impl EntrySource for Tile {
+    fn path(&self) -> &[u8] { b"Graphics\\Tilesets\\Tileset1.png" }
+    fn size(&self) -> usize { self.size }
+    fn open(&self) -> io::Result<impl io::Read> { File::open("Graphics/Tilesets/Tileset1.png") }
+}
+
+let size = std::fs::metadata("Graphics/Tilesets/Tileset1.png").unwrap().len();
+let entries = [Tile { size: usize::try_from(size).unwrap() }];
+let mut archive = File::create_new("Tileset.rgss3a").unwrap();
+encrypt(&entries, Engine::Vxace, &mut archive).unwrap();
+```
+
+For a seekable file, `decrypt_seek_alloc` only needs space for the longest path. A forward-only VX Ace reader retains the entry table. The visitor can stop reading a payload early and the decoder will skip the rest. A later failure can leave partial output.
+
+For other operations, see the [Rust API reference](https://docs.rs/rpgmad-lib/).
+
+## Features
+
+- `default` - enables `std`. Disable default features for `no_std`.
+- `alloc` - enables `decrypt_alloc` and `encrypt_to_vec`. Implied by `std`.
+- `serde` - enables serde serialization/deserialization for the error types.
 
 ## Support
 

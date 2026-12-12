@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rpgmard"
+dynamic = ["version"]
+requires-python = ">=3.10"
+description = "Streaming RPG Maker XP/VX/VX Ace archive encryption and decryption"
+readme = "README.md"
+license = "WTFPL"
+license-files = ["LICENSE.txt"]
+
+[tool.maturin]
+python-source = "bindings"
+module-name = "rpgmard._native"
+profile = "python-dist"

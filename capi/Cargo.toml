@@ -1,0 +1,37 @@
+[package]
+name = "rpgmard-capi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.capi.header]
+name = "rpgmard"
+subdirectory = "rpgmard"
+
+[package.metadata.capi.pkg_config]
+name = "rpgmard"
+filename = "rpgmard"
+# `Cflags` points above the `rpgmard/` header directory, so `#include <rpgmard/rpgmard.h>` works with any prefix.
+strip_include_path_components = 1
+
+[package.metadata.capi.library]
+name = "rpgmard"
+
+[lib]
+name = "rpgmard"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["std"]
+std = ["rpgmad-lib/std"]
+# `cargo-c` enables this feature, and refuses a package without it.
+capi = []
+
+[dependencies]
+rpgmad-lib = { path = "..", default-features = false }
+
+[lints]
+workspace = true

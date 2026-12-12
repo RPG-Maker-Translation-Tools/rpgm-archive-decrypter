@@ -1,0 +1,5 @@
+target
+artifacts
+fuzz.log
+coverage
+corpus

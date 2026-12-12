@@ -1,0 +1,34 @@
+[package]
+name = "rpgmad-lib-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[[bin]]
+name = "decrypt"
+path = "fuzz_targets/decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capi"
+path = "fuzz_targets/capi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode"
+path = "fuzz_targets/encode.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+afl = "0.19.2"
+rpgmad-lib = { path = ".." }
+rpgmard-capi = { path = "../capi", features = ["std"] }
+
+[lints]
+workspace = true

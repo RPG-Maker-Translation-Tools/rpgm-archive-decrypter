@@ -1,0 +1,9 @@
+# AFL++ dictionary for the RGSSAD formats, see docs/FORMAT.md. Fields are XORed with a key stream, which CmpLog's
+# transform mode (-l 2AT) solves; these are the constants it can't derive from a comparison.
+header_older="RGSSAD\x00\x01"
+header_vxace="RGSSAD\x00\x03"
+# XP/VX starting key 0xDEADCAFE.
+key_older="\xFE\xCA\xAD\xDE"
+# VX Ace stored key 0, and the table key 0 * 9 + 3 it gives, which also masks the zero terminator.
+key_vxace="\x00\x00\x00\x00"
+table_key_vxace="\x03\x00\x00\x00"

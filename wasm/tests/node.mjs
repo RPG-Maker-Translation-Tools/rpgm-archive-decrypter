@@ -6,6 +6,7 @@ const {
   Engine,
   StreamEntry,
   decryptArchive,
+  decryptArchiveSeek,
   decryptArchiveStream,
   encryptArchive,
   encryptArchiveStream,
@@ -67,6 +68,33 @@ for (const engine of [Engine.Older, Engine.Vxace]) {
   });
   assert.equal(seen, 2);
   assert.deepEqual(new Uint8Array(Buffer.concat(extracted)), payload);
+
+  let pos = 0;
+  const seekRead = (max) => {
+    const chunk = streamedArchive.subarray(pos, pos + Math.min(3, max));
+    pos += chunk.length;
+    return chunk;
+  };
+  const seek = (offset, whence) => {
+    pos = offset + [0, pos, streamedArchive.length][whence];
+    return pos;
+  };
+  const seekExtracted = [];
+  let seekSeen = 0;
+  decryptArchiveSeek(seekRead, seek, (entryPath, size) => {
+    assert.equal(size, payload.length);
+    if (seekSeen++ === 0) {
+      assert.deepEqual(entryPath, encoder.encode("skip"));
+      return null;
+    }
+    assert.deepEqual(entryPath, encoder.encode("keep"));
+    return (chunk) => {
+      seekExtracted.push(chunk);
+      return chunk.length;
+    };
+  });
+  assert.equal(seekSeen, 2);
+  assert.deepEqual(new Uint8Array(Buffer.concat(seekExtracted)), payload);
 }
 
 assert.equal(engineFromExtension("rgssad"), Engine.Older);

@@ -154,6 +154,7 @@ fn null_arguments() {
         assert!(rpgmard_encrypt(entries.as_ptr(), 1, VXACE, ptr::null_mut(), 0) == RpgmardStatus::NullArgument);
         assert_eq!(rpgmard_engine_from_extension(ptr::null(), 1), 0);
         assert!(!rpgmard_entry_path_is_safe(ptr::null(), 1));
+        rpgmard_set_panic_handler(None);
     }
 }
 
@@ -612,18 +613,13 @@ fn streaming_callbacks_round_trip_and_report_errors() {
 }
 
 #[test]
-fn seek_callbacks_round_trip_and_check_nulls() {
-    use std::io::{Cursor, Read as _, SeekFrom, Write as _};
+fn seek_decrypt_callbacks_and_nulls() {
+    use std::io::{Cursor, Read as _, SeekFrom};
 
     unsafe extern "C" fn read_cursor(ctx: *mut core::ffi::c_void, buf: *mut u8, len: usize) -> usize {
         let cursor = unsafe { &mut *ctx.cast::<Cursor<&[u8]>>() };
         let dst = unsafe { slice::from_raw_parts_mut(buf, len) };
         cursor.read(dst).unwrap_or(usize::MAX)
-    }
-    unsafe extern "C" fn write_cursor(ctx: *mut core::ffi::c_void, buf: *const u8, len: usize) -> usize {
-        let cursor = unsafe { &mut *ctx.cast::<Cursor<Vec<u8>>>() };
-        let src = unsafe { slice::from_raw_parts(buf, len) };
-        cursor.write(src).unwrap_or(usize::MAX)
     }
     unsafe extern "C" fn seek_cursor<T: std::io::Seek>(
         ctx: *mut core::ffi::c_void,
@@ -642,13 +638,6 @@ fn seek_callbacks_round_trip_and_check_nulls() {
         };
         unsafe { *out_pos = new_pos };
         true
-    }
-    unsafe extern "C" fn read_slice(ctx: *mut core::ffi::c_void, buf: *mut u8, len: usize) -> usize {
-        let slice_ref = unsafe { &mut *ctx.cast::<&[u8]>() };
-        let n = len.min(slice_ref.len());
-        unsafe { ptr::copy_nonoverlapping(slice_ref.as_ptr(), buf, n) };
-        *slice_ref = &slice_ref[n..];
-        n
     }
     unsafe extern "C" fn collect(
         ctx: *mut core::ffi::c_void,
@@ -673,45 +662,7 @@ fn seek_callbacks_round_trip_and_check_nulls() {
     }
 
     for engine in [OLDER, VXACE] {
-        let mut payload1: &[u8] = b"hello";
-        let mut payload2: &[u8] = b"world!";
-        let stream_entries = [
-            RpgmardStreamEntry {
-                path: b"first".as_ptr(),
-                path_len: 5,
-                size: payload1.len() as u32,
-                reader: RpgmardReader {
-                    context: (&raw mut payload1).cast(),
-                    read: Some(read_slice),
-                },
-            },
-            RpgmardStreamEntry {
-                path: b"second".as_ptr(),
-                path_len: 6,
-                size: payload2.len() as u32,
-                reader: RpgmardReader {
-                    context: (&raw mut payload2).cast(),
-                    read: Some(read_slice),
-                },
-            },
-        ];
-
-        let mut out = Cursor::new(Vec::<u8>::new());
-        let status = unsafe {
-            rpgmard_encrypt_seek(
-                stream_entries.as_ptr(),
-                stream_entries.len(),
-                engine,
-                RpgmardSeekWriter {
-                    context: (&raw mut out).cast(),
-                    write: Some(write_cursor),
-                    seek: Some(seek_cursor::<Cursor<Vec<u8>>>),
-                },
-            )
-        };
-        assert_eq!(status, RpgmardStatus::Ok);
-
-        let archive = out.into_inner();
+        let archive = encrypt(&[entry(b"first", b"hello"), entry(b"second", b"world!")], engine).unwrap();
         let mut in_cursor = Cursor::new(archive.as_slice());
         // Single-path buffer of 6 bytes (less than 5 + 6 = 11 total path bytes), zero records.
         let mut path_buf = [0u8; 6];
@@ -739,21 +690,6 @@ fn seek_callbacks_round_trip_and_check_nulls() {
         );
     }
 
-    assert_eq!(
-        unsafe {
-            rpgmard_encrypt_seek(
-                ptr::null(),
-                0,
-                VXACE,
-                RpgmardSeekWriter {
-                    context: ptr::null_mut(),
-                    write: None,
-                    seek: None,
-                },
-            )
-        },
-        RpgmardStatus::NullArgument
-    );
     assert_eq!(
         unsafe {
             rpgmard_decrypt_seek(

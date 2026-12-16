@@ -7,6 +7,7 @@
 //!
 //! Input: an API and engine byte, the pass and entry to change and how, then entries: each chunk of up to 11 bytes is
 //! split into a path and data.
+
 use rpgmad_lib::{
     ArchiveEntry, Engine, EntrySource, decrypt_in_place, encrypt, encrypt_seek, encrypt_to_vec, encrypt_uninit, io,
 };
@@ -203,10 +204,8 @@ fn run(data: &[u8]) {
         }
         _ => {
             let mut out = Cursor::new(Vec::new());
-            (
-                "encrypt_seek",
-                encrypt_seek(passes, engine, &mut out).ok().map(|()| out.into_inner()),
-            )
+            let archive = encrypt_seek(passes, engine, &mut out).ok().map(|()| out.into_inner());
+            ("encrypt_seek", archive)
         }
     };
 

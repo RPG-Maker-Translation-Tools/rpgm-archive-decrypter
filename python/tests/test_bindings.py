@@ -15,13 +15,13 @@ class Bindings(unittest.TestCase):
     def test_roundtrips(self):
         entries = [lib.ArchiveEntry(b"Data/test", b"abc" * 30001), lib.ArchiveEntry(b"\x82\xa0", b"")]
         for engine in lib.Engine:
+            output = io.BytesIO()
+            lib.encrypt(entries, engine, output)
+            expected = lib.encrypt_to_bytes(entries, engine)
+            self.assertEqual(output.getvalue(), expected)
+            self.assertEqual(len(expected), lib.encrypted_buffer_size(entries, engine))
+            self.assertEqual(len(expected), lib.archive_size(engine, [(len(e.path), e.size) for e in entries]))
             for seekable in (False, True):
-                output = io.BytesIO()
-                lib.encrypt(entries, engine, output, seekable=seekable)
-                expected = lib.encrypt_to_bytes(entries, engine)
-                self.assertEqual(output.getvalue(), expected)
-                self.assertEqual(len(expected), lib.encrypted_buffer_size(entries, engine))
-                self.assertEqual(len(expected), lib.archive_size(engine, [(len(e.path), e.size) for e in entries]))
                 for workspace in (None, lib.Workspace(64, 2)):
                     seen, retained = [], []
                     def visit(path, size, payload):
@@ -34,12 +34,11 @@ class Bindings(unittest.TestCase):
                     self.assertTrue(retained[0].closed)
                     with self.assertRaises(ValueError):
                         retained[0].read(1)
-                buffer = bytearray(expected)
-                decoded = lib.decrypt_in_place(buffer)
-                self.assertEqual(len(decoded), 2)
-                self.assertEqual([(bytes(e.path), bytes(e.data)) for e in decoded], [(e.path, e.data) for e in entries])
-                self.assertEqual(len(decoded), 0)
-
+            buffer = bytearray(expected)
+            decoded = lib.decrypt_in_place(buffer)
+            self.assertEqual(len(decoded), 2)
+            self.assertEqual([(bytes(e.path), bytes(e.data)) for e in decoded], [(e.path, e.data) for e in entries])
+            self.assertEqual(len(decoded), 0)
     def test_memory_and_empty(self):
         for engine in lib.Engine:
             entries = [lib.ArchiveEntry(b"test", b"payload")]
@@ -63,11 +62,15 @@ class Bindings(unittest.TestCase):
         seen = []
         lib.decrypt(io.BytesIO(archive), lambda path, size, payload: seen.append(payload.read(1)))
         self.assertEqual(seen, [b"a", b"e"])
+        seen = []
+        lib.decrypt(io.BytesIO(archive), lambda path, size, payload: seen.append(payload.read(None)))
+        self.assertEqual(seen, [b"abcd", b"efgh"])
         with self.assertRaises(lib.DecodeError) as error:
             lib.decrypt(io.BytesIO(archive), lambda *args: None, workspace=lib.Workspace(0, 0))
         self.assertEqual(error.exception.kind, "WorkspaceTooSmall")
         with self.assertRaises(lib.DecodeError) as error:
             lib.decrypt(io.BytesIO(b"garbage!"), lambda *args: None)
+        self.assertEqual(error.exception.kind, "Archive")
         self.assertIsInstance(error.exception.__cause__, lib.ExtractError)
         original = RuntimeError("original")
         def fail(*args):
@@ -94,24 +97,32 @@ class Bindings(unittest.TestCase):
         class Source:
             path = b"large"
             size = 2 * 1024 * 1024
-            def open(self): return Reader(self.size)
+            def __init__(self):
+                self.opened = []
+            def open(self):
+                reader = Reader(self.size)
+                reader.closed = False
+                reader.close = lambda: setattr(reader, "closed", True)
+                self.opened.append(reader)
+                return reader
         class Writer(io.BytesIO):
             def write(self, data): return super().write(data[:71])
+        source = Source()
         output = Writer()
-        lib.encrypt([Source()], lib.Engine.Older, output)
+        lib.encrypt([source], lib.Engine.Older, output)
+        self.assertEqual(len(source.opened), 1)
+        self.assertTrue(source.opened[0].closed)
         total = 0
         def visit(path, size, payload):
             nonlocal total
+            # Large explicit read requests must stay bounded instead of allocating the full declared size.
+            first = payload.read(size)
+            self.assertLessEqual(len(first), 65536)
+            total += len(first)
             chunk = bytearray(8192)
             while count := payload.readinto(chunk): total += count
         lib.decrypt(io.BytesIO(output.getvalue()), visit)
         self.assertEqual(total, Source.size)
-        buffer = bytearray(4)
-        lib.read_exact(io.BytesIO(b"abcd"), buffer)
-        self.assertEqual(buffer, b"abcd")
-        output = Writer()
-        lib.write_all(output, b"x" * 200)
-        self.assertEqual(output.getvalue(), b"x" * 200)
 
     def test_payload_reentrancy_and_threads(self):
         archive = lib.encrypt_to_bytes([lib.ArchiveEntry(b"a", b"abc")], lib.Engine.Older)

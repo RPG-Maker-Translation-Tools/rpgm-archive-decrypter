@@ -1,5 +1,3 @@
-//! The library's encoder and decoders must agree with the reference model in `common::reference`, which is written from
-//! the format description, on valid archives, damaged ones and arbitrary bytes.
 mod common;
 
 use common::reference::{Entries, reference, reference_encode};

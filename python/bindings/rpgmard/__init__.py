@@ -88,7 +88,7 @@ class Payload(RawIOBase):
             raise ValueError("payload belongs to another thread")
         if self.closed:
             raise ValueError("payload is closed")
-        size = operator.index(size)
+        size = -1 if size is None else operator.index(size)
         if size < 0:
             chunks = []
             while self._remaining:
@@ -119,13 +119,13 @@ def decrypt(reader, visitor, *, seekable=False, workspace=None):
     _native.decrypt(reader, visit, seekable, workspace)
 
 
-def encrypt(entries, engine, writer, *, seekable=False):
+def encrypt(entries, engine, writer):
     sources = []
     for entry in entries:
         if isinstance(entry, ArchiveEntry):
             entry = ArchiveEntry(bytes(entry.path), bytes(entry.data))
         sources.append((bytes(entry.path), entry.size, entry.open))
-    _native.encrypt(sources, engine, writer, seekable)
+    _native.encrypt(sources, engine, writer)
 
 
 def _memory_entries(entries):
@@ -157,41 +157,11 @@ def archive_size(engine, lengths):
 
 
 def encrypted_buffer_size(entries, engine):
-    return _native.encrypted_buffer_size(_memory_entries(entries), engine)
-
-
-def read_exact(reader, buffer):
-    view = memoryview(buffer).cast("B")
-    if view.readonly:
-        raise TypeError("read_exact requires writable storage")
-    position = 0
-    while position < len(view):
-        try:
-            data = reader.read(len(view) - position)
-        except InterruptedError:
-            continue
-        if not isinstance(data, bytes) or len(data) > len(view) - position:
-            raise ValueError("invalid read result")
-        if not data:
-            raise EOFError("unexpected end of stream")
-        view[position:position + len(data)] = data
-        position += len(data)
-
-
-def write_all(writer, buffer):
-    view = memoryview(buffer).cast("B")
-    while view:
-        try:
-            count = operator.index(writer.write(view.tobytes()))
-        except InterruptedError:
-            continue
-        if count <= 0 or count > len(view):
-            raise ValueError("invalid write count")
-        view = view[count:]
+    return _native.encrypted_buffer_size([(len(entry.path), len(entry.data)) for entry in entries], engine)
 
 
 __all__ = ["Engine", "ArchiveEntry", "Entries", "EntrySource", "Payload", "Workspace",
            "ExtractError", "EncryptError", "DecodeError", "EncodeError", "decrypt",
            "encrypt", "decrypt_in_place", "encrypt_into", "encrypt_to_bytes",
-           "archive_size", "encrypted_buffer_size", "read_exact", "write_all",
+           "archive_size", "encrypted_buffer_size",
            "XP_RGSSAD_EXT", "VX_RGSS2A_EXT", "VXACE_RGSS3A_EXT"]

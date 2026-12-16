@@ -10,7 +10,7 @@ Download the `std` or `nostd` archive for your platform (`rpgmard-<target>-<std|
 cargo cinstall --release -p rpgmard-capi --prefix=/usr/local
 ```
 
-## Getting started
+## Usage
 
 [`basic.c`](examples/basic.c) - Read the first entry from a nonempty archive and pack it into a new VX Ace archive.
 
@@ -21,25 +21,32 @@ cc -std=c17 examples/basic.c $(pkg-config --cflags --libs rpgmard) -o basic
 ./basic Game.rgss3a selection.rgss3a
 ```
 
-### no_std
+See the [examples](examples/README.md) and [tests](tests/README.md) for commands and required inputs.
+
+### Read and extract entries
+
+`rpgmard_decrypter_start` validates the mutable archive and returns a status. Check for `RPGMARD_STATUS_OK` before iterating. Entries from `rpgmard_decrypter_next_entry` borrow the buffer. Check `rpgmard_entry_path_is_safe` before extracting.
+
+### Pack files
+
+Choose the destination engine and size the output with `rpgmard_encrypted_buffer_size` before calling `rpgmard_encrypt`. A streaming writer can send the archive directly to disk. See [packing a file](examples/pack.c). Validate names before [extracting to disk](examples/extract.c).
+
+### Stream an archive
+
+Write with `rpgmard_encrypt_stream`. Use `rpgmard_decrypt_stream` for forward-only input or `rpgmard_decrypt_seek` to skip unread payloads by seeking. See [writing and reading a stream](examples/stream.c).
+
+### Runtime callbacks
 
 Build with `cargo build --release --no-default-features -p rpgmard-capi`. The library uses caller-provided buffers and needs no allocator.
 
-Optionally call `rpgmard_set_panic_handler(host_panic)` once before any other library call. `void host_panic(void)` (`RpgmardPanicFn`) runs on every panic and must never return or unwind. Without it, panics call `abort()` on hosted targets and spin on bare metal (`target_os = "none"`), so hosted targets must provide `abort()`.
+Call `rpgmard_set_allocator(host_alloc, host_free)` before any other library call to use a custom allocator in either build. It returns `true` once and `false` for a missing callback or repeated registration. With `std`, the system allocator is the default. Serialize registration and finish it before any thread uses the Rust global allocator. No allocations may be outstanding. Both callbacks must remain valid for the life of the process, work on every calling thread and never unwind or reenter the library.
 
-## API
+- `uint8_t *host_alloc(size_t size, size_t align)` (`RpgmardAllocFn`) returns at least `size` writable bytes aligned to `align`, or `NULL` on failure. Live allocations must not overlap.
+- `void host_free(uint8_t *ptr, size_t size, size_t align)` (`RpgmardFreeFn`) receives the original pointer, size and alignment.
 
-Check `RpgmardStatus` against `RPGMARD_STATUS_OK`. Archive paths are byte spans. Check each path before writing to disk.
+With `std`, `rpgmard_set_panic_handler` does nothing. Without `std`, pass a `void host_panic(void)` callback (`RpgmardPanicFn`) or `NULL` to restore the default. Synchronize handler changes with all library calls and other handler changes. Handlers must remain valid for the life of the process and never return, unwind or reenter the library. The default calls `abort()` on hosted targets and spins on bare metal (`target_os = "none"`).
 
-| Functions | Behavior |
-| --- | --- |
-| `rpgmard_engine_from_extension` | Resolve an extension to `RpgmardEngine` or zero for an unknown extension. |
-| `rpgmard_status_message`, `rpgmard_entry_path_is_safe` | Get a status description or check a path for unsafe components. Filesystem links and collisions still need separate checks. |
-| `rpgmard_decrypter_init`, `rpgmard_decrypter_start` | Initialize caller-owned `RpgmardDecrypter` storage and start on a writable archive. Starting again on the same decrypted bytes is invalid. |
-| `rpgmard_decrypter_entries_left`, `rpgmard_decrypter_next_entry` | Count remaining entries and advance until `false`. Each `RpgmardArchiveEntry` borrows the modified input. |
-| `rpgmard_encrypted_buffer_size`, `rpgmard_encrypt` | Size and fill a caller buffer from entries and an engine. The size query returns zero for invalid arguments or `SIZE_MAX` on overflow. |
-| `rpgmard_encrypt_stream`, `rpgmard_decrypt_stream` | Use `RpgmardStreamEntry` readers and a `RpgmardWriter` for sequential output. On input, the visitor may use the `RpgmardReader` only during the call. Unread bytes are skipped. For sequential VX Ace input, zero-initialize one `RpgmardRecord` per entry and reserve scratch space for paths. |
-| `rpgmard_encrypt_seek`, `rpgmard_decrypt_seek` | Use `RpgmardSeekWriter` or `RpgmardSeekReader` with `RpgmardSeekFrom`. Decryption needs only the longest path as scratch space. Transfer callbacks return a byte count or `SIZE_MAX` on failure. |
+The API is documented on its declarations in the `rpgmard/rpgmard.h` header.
 
 ## License
 

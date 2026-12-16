@@ -1,3 +1,13 @@
+//! Read archive entries in place and encrypt them into caller-provided storage.
+//!
+//! ```c
+//! RpgmardDecrypter reader;
+//! RpgmardArchiveEntry entry;
+//! if (rpgmard_decrypter_init(&reader) == RPGMARD_STATUS_OK &&
+//!     rpgmard_decrypter_start(&reader, bytes, size) == RPGMARD_STATUS_OK)
+//!     while (rpgmard_decrypter_next_entry(&reader, &entry)) printf("%zu\n", entry.data_len);
+//! ```
+
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use core::{
@@ -9,55 +19,8 @@ use rpgmad_lib::{ArchiveEntry as InnerArchiveEntry, EncryptError, Engine as Inne
 mod stream;
 pub use stream::*;
 
-#[cfg(not(feature = "std"))]
-use core::sync::atomic::{AtomicUsize, Ordering};
-
-#[cfg(not(feature = "std"))]
-static PANIC_FN: AtomicUsize = AtomicUsize::new(0);
-
-/// Replaces the library's panic behavior. Never returns.
-pub type RpgmardPanicFn = unsafe extern "C" fn() -> !;
-
-/// Registers the host's panic handler. Built without `std`, panics call it instead of trapping; with `std`,
-/// this has no effect. Optional. Call it before any other library call.
-///
-/// # Safety
-/// The handler must stay valid for the life of the process, must never return or unwind, and must not
-/// reenter the library.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rpgmard_set_panic_handler(handler: RpgmardPanicFn) {
-    #[cfg(not(feature = "std"))]
-    PANIC_FN.store(handler as usize, Ordering::Release);
-    #[cfg(feature = "std")]
-    let _ = handler;
-}
-
-// No heap types, so no_std needs only a panic handler. Doesn't link `std`, to avoid a duplicate lang item.
-#[cfg(not(feature = "std"))]
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    let handler = PANIC_FN.load(Ordering::Acquire);
-    if handler != 0 {
-        // SAFETY: the only nonzero value stored is a `RpgmardPanicFn` cast by the setter.
-        let handler: RpgmardPanicFn = unsafe { core::mem::transmute(handler) };
-        // SAFETY: the host guarantees the handler never returns or unwinds.
-        unsafe { handler() }
-    }
-
-    #[cfg(target_os = "none")]
-    loop {
-        core::hint::spin_loop();
-    }
-
-    #[cfg(not(target_os = "none"))]
-    {
-        unsafe extern "C" {
-            fn abort() -> !;
-        }
-        // SAFETY: C `abort` has no preconditions.
-        unsafe { abort() }
-    }
-}
+mod runtime;
+pub use runtime::*;
 
 // The prebuilt `core` refers to the unwinding personality, even though this build aborts on panic. Without it,
 // neither the static nor the shared library links.
@@ -478,5 +441,4 @@ pub unsafe extern "C" fn rpgmard_encrypt(
 }
 
 #[cfg(all(test, feature = "std"))]
-#[allow(clippy::pedantic, clippy::nursery, clippy::type_complexity)]
 mod tests;

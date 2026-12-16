@@ -1,3 +1,46 @@
+## 8.2.0 [Unreleased]
+
+### Removed
+
+- C API: Removed seek-specific encryption. Use `rpgmard_encrypt_stream` with `RpgmardWriter` instead.
+- WASM: Removed seek-specific encryption. Use `encryptArchiveStream` instead.
+- Python: Removed seek-specific encryption. Use `encrypt` without `seekable` instead.
+- Python: Removed `read_exact` and `write_all` helpers.
+
+### Changed
+
+- `rpgmad decrypt` now reuses a single 64 KiB buffer across entries.
+- Rust `encrypt_seek` now uses the same metadata passes as `encrypt`.
+- `decrypt_seek` and `decrypt_seek_alloc` now skip unread payloads by seeking instead of reading them.
+
+### Fixed
+
+- `rpgmad encrypt` now reports errors writing the last block of an archive.
+- `rpgmad` recognizes hard links to the archive when extracting or replacing it.
+- Rust `encrypt_seek` now checks archive limits before writing.
+- `decrypt_seek` and `decrypt_seek_alloc` now reject VX Ace payloads starting inside the four-byte table terminator before invoking the entry visitor.
+- Rust `encrypt` and `encrypt_seek` now reject VX Ace entry iterators that swap entry sizes between passes with `EncryptError::ChangedEntries`.
+
+### WASM
+
+- Re-exported `decrypt_archive_seek` from `rpgmard-wasm`.
+
+### C API
+
+- Callers must synchronize allocator registration and panic handler changes with library use.
+- Added `rpgmard_set_allocator(alloc, free)` in both builds. Caller-owned buffer operations still need no allocator.
+- `rpgmard_set_panic_handler` in C now accepts `NULL` to reset the panic handler to the default behavior.
+- The C streaming payload reader only zeroes the requested chunk prefix.
+
+### Python
+
+- `Payload.read` now caps per-read allocations to 64 KiB.
+- `encrypt` now closes streams returned by `EntrySource.open`.
+- `DecodeError` now sets `kind = "Archive"` when wrapping an `ExtractError`.
+- `encrypted_buffer_size` no longer copies entry payloads.
+- `Payload.read` now accepts `None` (matching `io.RawIOBase`).
+- `Payload.read` now uses a stack buffer for reads up to 8 KiB.
+
 ## 8.1.0
 
 - Added `rpgmard_set_panic_handler`. The `no_std` C API no longer hardcodes CPU traps on panic; without a handler, it aborts on hosted targets and spins on bare metal.

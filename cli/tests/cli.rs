@@ -1,15 +1,3 @@
-//! Runs the `rpgmad` executable and checks what the CLI itself decides: which files it packs, what it writes where,
-//! what it refuses, and how it hands both to `rpgmad-lib`.
-//!
-//! Deliberately left out, as `rpgmad-lib` tests it:
-//! - the cipher, the byte layout of both formats and their agreement with a reference implementation;
-//! - rejection of damaged, truncated or corrupt archives, and the entry count and name length budgets;
-//! - the rules of `ArchiveEntry::path_components` and `Engine::from_extension` (here only that the CLI applies them);
-//! - the stream reader and writer: read sizes, entry order, entries changing between passes, open, write and flush
-//!   errors (here only that a source file which fails is named).
-//!
-//! Archives that `rpgmad` would never write are built with the library's encoder, so no bytes are spelled out here.
-
 use rpgmad_lib::{ArchiveEntry, Engine, encrypt_to_vec};
 use std::{
     fs::{create_dir_all, read, remove_dir_all, write},
@@ -271,6 +259,7 @@ fn existing_archive_is_replaced_only_with_overwrite_and_never_packed() {
     // Inside a packed folder, and spelled differently the second time.
     workspace.ok(&["encrypt", "-e", "xp", "-o", "Data/Game.rgssad"]);
     let first = workspace.read("Data/Game.rgssad");
+    std::fs::hard_link(workspace.path("Data/Game.rgssad"), workspace.path("Data/alias")).unwrap();
 
     workspace.write("Data/d.rxdata", b"changed");
     workspace.fails(
@@ -285,6 +274,32 @@ fn existing_archive_is_replaced_only_with_overwrite_and_never_packed() {
     workspace.ok(&["decrypt", "-i", "Data/Game.rgssad", "-o", "out"]);
     assert_eq!(workspace.read("out/Data/d.rxdata"), b"changed");
     assert!(!workspace.exists("out/Data/Game.rgssad"));
+    assert!(!workspace.exists("out/Data/alias"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn encrypt_reports_failure_writing_a_small_archive() {
+    let workspace = Workspace::new("full_disk");
+    workspace.write("Data/file", b"small");
+    std::os::unix::fs::symlink("/dev/full", workspace.path("full")).unwrap();
+    workspace.fails(
+        &["encrypt", "-e", "xp", "-o", "full", "--overwrite"],
+        "Failed to encrypt",
+    );
+}
+
+#[test]
+fn decrypt_preserves_archive_linked_to_an_entry() {
+    let workspace = Workspace::new("archive_link");
+    workspace.archive("Game.rgssad", &[("alias", "bad")]);
+    let archive = workspace.read("Game.rgssad");
+    std::fs::hard_link(workspace.path("Game.rgssad"), workspace.path("alias")).unwrap();
+    workspace.fails(
+        &["decrypt", "-i", "Game.rgssad", "--overwrite"],
+        "overwrite the archive",
+    );
+    assert_eq!(workspace.read("Game.rgssad"), archive);
 }
 
 #[test]

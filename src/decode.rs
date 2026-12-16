@@ -1,3 +1,25 @@
+//! Visit an archive's entries from a byte stream, in storage you provide. [`decrypt`] reads
+//! forward only and needs a path buffer and one [`Record`] per VX Ace entry.
+//! [`decrypt_seek`] needs a seekable stream and the path buffer only. The `_alloc` variants
+//! size the storage themselves.
+//!
+//! ```
+//! use rpgmad_lib::{ArchiveEntry, Engine, Record, decrypt, encrypt_to_slice, io};
+//!
+//! let mut bytes = [0; 128];
+//! let entry = ArchiveEntry { path: b"Data\\Items.rvdata2", data: b"items" };
+//! let archive = encrypt_to_slice([entry], Engine::Vxace, &mut bytes).unwrap();
+//!
+//! let (mut paths, mut records) = ([0; 64], [Record::default(); 1]);
+//! decrypt(&mut &archive[..], &mut paths, &mut records, |_path, size, payload| {
+//!     let mut data = [0; 5];
+//!     io::read_exact(payload, &mut data)?;
+//!     assert_eq!((size, &data), (5, b"items"));
+//!     Ok::<_, io::Error>(())
+//! })
+//! .unwrap();
+//! ```
+
 use super::{Cipher, ExtractError, MAX_ENTRIES, io, parse_header, step_older};
 use core::fmt;
 
@@ -81,7 +103,6 @@ impl<T: Copy + Default> Storage<'_, T> {
 }
 
 impl io::ReadFailure {
-    #[allow(clippy::missing_const_for_fn)]
     fn at<E>(self, offset: u64) -> DecodeError<E> {
         match self {
             Self::Eof => DecodeError::Archive(ExtractError::Truncated { offset }),
@@ -240,10 +261,13 @@ impl Buffer {
     }
 }
 
+type SeekFn<R> = fn(&mut Buffer, &mut R, u64) -> io::Result<()>;
+
 /// Bounded plaintext for the current entry. Also implements `std::io::Read` with the `std` feature.
 pub struct Payload<'a, R: ?Sized> {
     reader: &'a mut R,
     buf: &'a mut Buffer,
+    seek: Option<(u64, SeekFn<R>)>,
     remaining: u32,
     key: u32,
     lane: usize,
@@ -262,6 +286,13 @@ impl<R: io::Read + ?Sized> PayloadRead for Payload<'_, R> {
         }
         if let Some(err) = &self.failure {
             return Err(err.kind().into());
+        }
+        if let Some((pos, seek)) = self.seek.take() {
+            if let Err(err) = seek(self.buf, self.reader, pos) {
+                let kind = err.kind();
+                self.failure = Some(io::ReadFailure::Io(err));
+                return Err(kind.into());
+            }
         }
         let read = match self.buf.read_required(self.reader, &mut buf[..n]) {
             Ok(n) => n,
@@ -299,12 +330,13 @@ fn visit<R: io::Read + ?Sized, E>(
     path: &[u8],
     size: u32,
     key: u32,
+    seek: Option<(u64, SeekFn<R>)>,
     visitor: &mut impl FnMut(&[u8], u32, &mut Payload<'_, R>) -> Result<(), E>,
-) -> Result<(), DecodeError<E>> {
-    let start = buf.pos;
+) -> Result<u32, DecodeError<E>> {
     let mut payload = Payload {
         reader,
         buf,
+        seek,
         remaining: size,
         key,
         lane: 0,
@@ -315,11 +347,7 @@ fn visit<R: io::Read + ?Sized, E>(
         return Err(err.at(buf.pos));
     }
     result.map_err(DecodeError::Visitor)?;
-    let left = u64::from(payload.remaining);
-    if left != 0 {
-        buf.skip(reader, left, start)?;
-    }
-    Ok(())
+    Ok(payload.remaining)
 }
 
 fn decode_older<R: io::Read + ?Sized, E>(
@@ -328,6 +356,7 @@ fn decode_older<R: io::Read + ?Sized, E>(
     paths: &mut Storage<u8>,
     cipher: &mut Cipher,
     visitor: &mut impl FnMut(&[u8], u32, &mut Payload<'_, R>) -> Result<(), E>,
+    mut skip: impl FnMut(&mut R, &mut Buffer, u64, u64) -> Result<(), DecodeError<E>>,
 ) -> Result<(), DecodeError<E>> {
     let mut count = 0;
     while let Some(raw_len) = buf.try_word(reader)? {
@@ -337,7 +366,19 @@ fn decode_older<R: io::Read + ?Sized, E>(
         let len = cipher.xor_u32_older(raw_len) as usize;
         buf.path(reader, paths, 0, len, cipher)?;
         let size = cipher.xor_u32_older(buf.word(reader)?);
-        visit(reader, buf, &paths.slice()[..len], size, cipher.key, visitor)?;
+        let start = buf.pos;
+        let left = u64::from(visit(
+            reader,
+            buf,
+            &paths.slice()[..len],
+            size,
+            cipher.key,
+            None,
+            visitor,
+        )?);
+        if left != 0 {
+            skip(reader, buf, left, start)?;
+        }
         count += 1;
     }
     Ok(())
@@ -355,7 +396,14 @@ fn decode<R: io::Read + ?Sized, E>(
     let engine = parse_header(header)?;
     let mut cipher = Cipher::new(engine);
     if engine.is_older() {
-        return decode_older(reader, &mut buf, &mut paths, &mut cipher, &mut visitor);
+        return decode_older(
+            reader,
+            &mut buf,
+            &mut paths,
+            &mut cipher,
+            &mut visitor,
+            |reader, buf, left, start| buf.skip(reader, left, start),
+        );
     }
     let mut count = 0;
     cipher.key = buf.word(reader)?;
@@ -413,7 +461,19 @@ fn decode<R: io::Read + ?Sized, E>(
         }
         let (path, rest) = names.split_at(record.path_len as usize);
         names = rest;
-        visit(reader, &mut buf, path, record.size, record.key, &mut visitor)?;
+        let start = buf.pos;
+        let left = u64::from(visit(
+            reader,
+            &mut buf,
+            path,
+            record.size,
+            record.key,
+            None,
+            &mut visitor,
+        )?);
+        if left != 0 {
+            buf.skip(reader, left, start)?;
+        }
     }
     Ok(())
 }
@@ -452,6 +512,14 @@ pub fn decrypt_alloc<R: io::Read + ?Sized, E>(
     )
 }
 
+fn stream_end<R: io::Seek + ?Sized>(buf: &Buffer, reader: &mut R) -> io::Result<u64> {
+    // Seeking past the end succeeds, so an empty payload or skipped tail there would pass without an error.
+    // The reader then returns to where the buffer's bytes end.
+    let end = reader.seek(io::SeekFrom::End(0))?;
+    reader.seek(io::SeekFrom::Start(buf.pos + buf.available() as u64))?;
+    Ok(end)
+}
+
 fn decode_seek<R: io::Read + io::Seek + ?Sized, E>(
     reader: &mut R,
     mut paths: Storage<u8>,
@@ -463,14 +531,27 @@ fn decode_seek<R: io::Read + io::Seek + ?Sized, E>(
     let engine = parse_header(header)?;
     let mut cipher = Cipher::new(engine);
     if engine.is_older() {
-        return decode_older(reader, &mut buf, &mut paths, &mut cipher, &mut visitor);
+        let end = stream_end(&buf, reader)?;
+        return decode_older(
+            reader,
+            &mut buf,
+            &mut paths,
+            &mut cipher,
+            &mut visitor,
+            |reader, buf, left, start| {
+                let target = buf
+                    .pos
+                    .checked_add(left)
+                    .filter(|&pos| pos <= end)
+                    .ok_or(ExtractError::Truncated { offset: start })?;
+                buf.seek(reader, target)?;
+                Ok(())
+            },
+        );
     }
     cipher.key = buf.word(reader)?;
     cipher.update_key_vxace();
-    // Seeking past the end succeeds, so an empty payload there would be read without an error. The reader then returns
-    // to where the buffer's bytes end.
-    let end = reader.seek(io::SeekFrom::End(0))?;
-    reader.seek(io::SeekFrom::Start(buf.pos + buf.available() as u64))?;
+    let end = stream_end(&buf, reader)?;
     let mut count = 0usize;
     let mut min_offset = 0u64;
     let mut first_offset: Option<u64> = None;
@@ -478,12 +559,6 @@ fn decode_seek<R: io::Read + io::Seek + ?Sized, E>(
         let pos = buf.pos;
         let offset = buf.word(reader)? ^ cipher.key;
         if offset == 0 {
-            if first_offset.is_some_and(|first| first < buf.pos) {
-                return Err(ExtractError::Corrupt {
-                    offset: super::VXACE_TABLE_START,
-                }
-                .into());
-            }
             break;
         }
         if count == MAX_ENTRIES {
@@ -503,7 +578,8 @@ fn decode_seek<R: io::Read + io::Seek + ?Sized, E>(
         }
         buf.path(reader, &mut paths, 0, path_len as usize, &mut cipher)?;
         let next_table_pos = buf.pos;
-        if u64::from(offset) < next_table_pos || first_offset.is_some_and(|first| first < next_table_pos) {
+        let min_content = next_table_pos + size_of::<u32>() as u64;
+        if first_offset.is_some_and(|first| first < min_content) {
             return Err(ExtractError::Corrupt {
                 offset: super::VXACE_TABLE_START,
             }
@@ -515,16 +591,18 @@ fn decode_seek<R: io::Read + io::Seek + ?Sized, E>(
             }
             .into());
         }
-        buf.seek(reader, u64::from(offset))?;
         visit(
             reader,
             &mut buf,
             &paths.slice()[..path_len as usize],
             size,
             key,
+            Some((u64::from(offset), Buffer::seek)),
             &mut visitor,
         )?;
-        buf.seek(reader, next_table_pos)?;
+        if buf.pos != next_table_pos {
+            buf.seek(reader, next_table_pos)?;
+        }
         count += 1;
     }
     Ok(())

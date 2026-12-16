@@ -1,33 +1,6 @@
+#include "files.h"
+
 #include <rpgmard/rpgmard.h>
-
-#include <stdio.h>
-#include <stdlib.h>
-
-static uint8_t* read_file(const char* path, size_t* size) {
-    FILE* file = fopen(path, "rb");
-    if (!file)
-        return NULL;
-    long length = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
-    uint8_t* bytes = NULL;
-    if (length > 0 && fseek(file, 0, SEEK_SET) == 0) {
-        *size = (size_t)length;
-        bytes = malloc(*size);
-        if (bytes && fread(bytes, 1, *size, file) != *size) {
-            free(bytes);
-            bytes = NULL;
-        }
-    }
-    fclose(file);
-    return bytes;
-}
-
-static bool save(const char* path, const uint8_t* bytes, size_t size) {
-    FILE* file = fopen(path, "wbx");
-    if (!file)
-        return false;
-    bool ok = !size || fwrite(bytes, 1, size, file) == size;
-    return fclose(file) == 0 && ok;
-}
 
 static bool repack(uint8_t* bytes, size_t size, const char* output) {
     RpgmardDecrypter reader;
@@ -48,7 +21,7 @@ static bool repack(uint8_t* bytes, size_t size, const char* output) {
     if (!packed)
         return false;
     bool ok = rpgmard_encrypt(&entry, 1, RPGMARD_ENGINE_VXACE, packed, length) == RPGMARD_STATUS_OK &&
-              save(output, packed, length);
+              save_new(output, packed, length);
     free(packed);
     return ok;
 }

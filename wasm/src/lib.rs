@@ -1,4 +1,9 @@
 //! `encryptArchive` consumes the supplied entries.
+//!
+//! ```js
+//! const entries = api.decryptArchive(bytes);
+//! const packed = api.encryptArchive(entries, api.Engine.Vxace);
+//! ```
 
 use js_sys::{Array, Function, Object, Symbol, Uint8Array};
 use rpgmad_lib::{ArchiveEntry as InnerArchiveEntry, Engine as InnerEngine};
@@ -6,12 +11,9 @@ use std::io;
 use wasm_bindgen::prelude::*;
 
 mod stream;
-pub use stream::{StreamEntry, decrypt_archive_stream, encrypt_archive_stream};
+pub use stream::{StreamEntry, decrypt_archive_seek, decrypt_archive_stream, encrypt_archive_stream};
 
 mod engine {
-    // wasm-bindgen compares the numeric discriminant exactly when decoding an enum from JS.
-    #![allow(clippy::float_cmp)]
-
     use wasm_bindgen::prelude::*;
 
     /// Target/source RPG Maker engine of an archive.
@@ -94,7 +96,6 @@ impl ArchiveEntry {
     /// Creates an entry to pass to `encryptArchive`.
     #[wasm_bindgen(constructor)]
     #[must_use]
-    #[allow(clippy::missing_const_for_fn)]
     pub fn new(path: Uint8Array, data: Uint8Array) -> Self {
         Self { path, data }
     }
@@ -102,7 +103,6 @@ impl ArchiveEntry {
     // Overrides the generated `free`, being later in the JavaScript class. On a consumed entry both throw from inside
     // wasm, but the generated one has taken stack by then, which is never given back.
     #[wasm_bindgen(js_name = free, skip_typescript)]
-    #[allow(clippy::needless_pass_by_value, clippy::unused_self, clippy::missing_const_for_fn)]
     pub fn free_js(self) {}
 }
 
@@ -185,7 +185,6 @@ impl TypedArrays {
         }
         let length = call(&self.length, array).map_err(error)?;
         let size = length.as_f64().filter(|&size| size <= f64::from(u32::MAX));
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let size = size.ok_or_else(too_large)? as u32;
         let buffer = call(&self.buffer, array).map_err(error)?;
         let offset = call(&self.byte_offset, array).map_err(error)?;

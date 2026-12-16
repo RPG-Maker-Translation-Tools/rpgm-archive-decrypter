@@ -17,6 +17,7 @@ exclude = [
     "/.github",
     "/.gitignore",
     "/.gitattributes",
+    "/examples",
     "/tests",
     "/docs",
     "/CHANGELOG.md",
@@ -28,7 +29,7 @@ members = [".", "capi", "cli", "fuzz", "python", "wasm"]
 resolver = "3"
 
 [workspace.package]
-version = "8.1.0"
+version = "8.2.0"
 edition = "2024"
 rust-version = "1.85.0"
 authors = ["savannstm <savannstm@gmail.com>"]
@@ -55,9 +56,25 @@ serde = { version = "1.0.230", default-features = false, features = [
 
 [dev-dependencies]
 encoding_rs = "0.8.44"
-marshal-rs = "5.0.0"
+marshal-rs = "5.1.1"
 proptest = "1.12.0"
 serde_json = "1.0.157"
+
+[[example]]
+name = "basic"
+required-features = ["alloc"]
+
+[[example]]
+name = "extract"
+required-features = ["std"]
+
+[[example]]
+name = "pack"
+required-features = ["std"]
+
+[[example]]
+name = "stream"
+required-features = ["std"]
 
 [profile.dev]
 panic = "abort"

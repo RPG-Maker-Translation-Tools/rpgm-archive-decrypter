@@ -1,10 +1,3 @@
-//! A small, safe, allocating decoder and encoder written from the format description. The fuzz targets and the
-//! differential tests compare the library with it, so this file must not share code with `src/`.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Reference fixtures use low cipher bytes and bounded archive lengths."
-)]
-
 use std::io::{Read, Seek, SeekFrom};
 
 pub type Entries = Vec<(Vec<u8>, Vec<u8>)>;

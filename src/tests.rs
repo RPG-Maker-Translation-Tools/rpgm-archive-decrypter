@@ -314,8 +314,9 @@ fn archives_over_the_entry_limit_are_rejected() {
         }
 
         for engine in [Engine::Older, Engine::Vxace] {
+            let result = encrypt_seek(over_limit(), engine, &mut NullSeekWriter(0));
             assert!(matches!(
-                encrypt_seek(over_limit(), engine, &mut NullSeekWriter(0)),
+                result,
                 Err(EncodeError::Archive(EncryptError::TooManyEntries))
             ));
         }

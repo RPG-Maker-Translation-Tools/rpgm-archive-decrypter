@@ -1,3 +1,10 @@
+//! Stream archive data through callbacks with caller-provided scratch space.
+//!
+//! ```c
+//! RpgmardSeekReader reader = { file, file_read, file_seek };
+//! RpgmardStatus status = rpgmard_decrypt_seek(reader, paths, sizeof paths, NULL, skip);
+//! ```
+
 use super::{RpgmardStatus, bytes, parse_engine};
 use core::{ffi::c_void, mem, slice};
 use rpgmad_lib::{
@@ -38,14 +45,6 @@ pub struct RpgmardWriter {
 pub struct RpgmardSeekReader {
     pub context: *mut c_void,
     pub read: Option<unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> usize>,
-    pub seek: Option<unsafe extern "C" fn(*mut c_void, i64, RpgmardSeekFrom, *mut u64) -> bool>,
-}
-
-/// A seekable byte writer. `seek` writes the new absolute position to `out_pos` and returns true on success.
-#[repr(C)]
-pub struct RpgmardSeekWriter {
-    pub context: *mut c_void,
-    pub write: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> usize>,
     pub seek: Option<unsafe extern "C" fn(*mut c_void, i64, RpgmardSeekFrom, *mut u64) -> bool>,
 }
 
@@ -144,18 +143,6 @@ impl io::Seek for SeekReader {
     }
 }
 
-struct SeekWriter(RpgmardSeekWriter);
-impl io::Write for SeekWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        write_with(self.0.write, self.0.context, buf)
-    }
-}
-impl io::Seek for SeekWriter {
-    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-        seek_with(self.0.seek, self.0.context, pos)
-    }
-}
-
 struct Source<'a>(&'a RpgmardStreamEntry);
 impl EntrySource for Source<'_> {
     fn path(&self) -> &[u8] {
@@ -214,17 +201,19 @@ unsafe extern "C" fn read_payload<R: io::Read>(context: *mut c_void, buf: *mut u
     if buf.is_null() || len > isize::MAX as usize {
         return usize::MAX;
     }
-    let mut scratch = [0; 8192];
-    let limit = len.min(scratch.len());
-    // SAFETY: the visitor uses the live reader exclusively. The C output may be uninitialized;
-    // copy only the initialized prefix returned by Read and leave the rest of the buffer untouched.
+    let mut scratch = mem::MaybeUninit::<[u8; 8192]>::uninit();
+    let limit = len.min(8192);
+    // SAFETY: the visitor uses the live reader exclusively. Only the requested prefix of `scratch` is zeroed before
+    // constructing `&mut [u8]`, and only the initialized prefix returned by Read is copied to the C output buffer.
     unsafe {
+        let ptr = scratch.as_mut_ptr().cast::<u8>();
+        ptr.write_bytes(0, limit);
         (&mut *context.cast::<R>())
-            .read(&mut scratch[..limit])
+            .read(slice::from_raw_parts_mut(ptr, limit))
             .ok()
             .filter(|&n| n <= limit)
             .map_or(usize::MAX, |n| {
-                core::ptr::copy_nonoverlapping(scratch.as_ptr(), buf, n);
+                core::ptr::copy_nonoverlapping(ptr, buf, n);
                 n
             })
     }
@@ -280,42 +269,6 @@ pub unsafe extern "C" fn rpgmard_decrypt_stream(
         Err(DecodeError::Archive(err)) => err.into(),
         Err(DecodeError::Io(_) | DecodeError::Visitor(())) => RpgmardStatus::IoError,
         Err(DecodeError::WorkspaceTooSmall) => RpgmardStatus::WorkspaceTooSmall,
-    }
-}
-
-/// Encrypts to a seekable writer without an up-front layout pass. Each payload reader is consumed once.
-/// # Safety
-/// Same requirements as `rpgmard_encrypt_stream`, plus `writer.seek` must be valid, return true on success, and write
-/// the new absolute byte offset to `out_pos`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rpgmard_encrypt_seek(
-    entries: *const RpgmardStreamEntry,
-    count: usize,
-    engine: u32,
-    writer: RpgmardSeekWriter,
-) -> RpgmardStatus {
-    let Some(engine) = parse_engine(engine) else {
-        return RpgmardStatus::InvalidEngine;
-    };
-    if writer.write.is_none() || writer.seek.is_none() || (entries.is_null() && count != 0) {
-        return RpgmardStatus::NullArgument;
-    }
-    let entries = if count == 0 {
-        &[]
-    } else {
-        // SAFETY: non-null and readable for count entries by the caller's contract.
-        unsafe { slice::from_raw_parts(entries, count) }
-    };
-    if entries
-        .iter()
-        .any(|e| (e.path_len != 0 && e.path.is_null()) || e.reader.read.is_none())
-    {
-        return RpgmardStatus::NullArgument;
-    }
-    match rpgmad_lib::encrypt_seek(entries.iter().map(Source), engine, &mut SeekWriter(writer)) {
-        Ok(()) => RpgmardStatus::Ok,
-        Err(EncodeError::Archive(err)) => err.into(),
-        Err(EncodeError::Io(_)) => RpgmardStatus::IoError,
     }
 }
 

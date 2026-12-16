@@ -1,3 +1,12 @@
+//! Read or write an archive in chunks through synchronous callbacks.
+//!
+//! ```js
+//! api.decryptArchiveStream(read, (path, size) => {
+//!     console.log(path, size);
+//!     return chunk => chunk.length;
+//! });
+//! ```
+
 use super::{Engine, TypedArrays, copy_array};
 use js_sys::{Function, Uint8Array};
 use rpgmad_lib::{DecodeError, EncodeError, EntrySource};
@@ -6,9 +15,13 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const CALLBACK_TYPES: &str = "
+/** Returns at most `maxBytes` bytes, empty at EOF. Callbacks are synchronous. */
 export type ArchiveRead = (maxBytes: number) => Uint8Array;
+/** Returns the number of bytes accepted. */
 export type ArchiveWrite = (chunk: Uint8Array) => number;
+/** Returns the new absolute position. */
 export type ArchiveSeek = (offset: number, whence: number) => number;
+/** Selects the output for an entry; `null` skips its payload. */
 export type ArchiveVisit = (path: Uint8Array, size: number) => ArchiveWrite | null;
 ";
 
@@ -40,7 +53,6 @@ impl StreamEntry {
         }
         let too_large = || JsError::new("Entry path is too large");
         let (path, len) = TypedArrays::new()?.view(path, too_large)?;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Ok(Self {
             path: copy_array(&path, len, too_large)?,
             size: size as u32,
@@ -120,7 +132,6 @@ impl io::Write for Callback<'_> {
                 self.state
                     .failed(JsError::new("Write must return a valid byte count").into())
             })?;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Ok(count as usize)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -142,18 +153,6 @@ impl io::Read for SeekCallback<'_> {
         .read(buf)
     }
 }
-impl io::Write for SeekCallback<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        Callback {
-            function: self.transfer,
-            state: self.state,
-        }
-        .write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 impl io::Seek for SeekCallback<'_> {
     fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
         const MAX_SAFE: u64 = (1u64 << 53) - 1;
@@ -163,21 +162,18 @@ impl io::Seek for SeekCallback<'_> {
                 if n > MAX_SAFE {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                #[allow(clippy::cast_precision_loss)]
                 (n as f64, 0u32)
             }
             io::SeekFrom::Current(n) => {
                 if n.unsigned_abs() > MAX_SAFE {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                #[allow(clippy::cast_precision_loss)]
                 (n as f64, 1u32)
             }
             io::SeekFrom::End(n) => {
                 if n.unsigned_abs() > MAX_SAFE {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                #[allow(clippy::cast_precision_loss)]
                 (n as f64, 2u32)
             }
         };
@@ -192,7 +188,6 @@ impl io::Seek for SeekCallback<'_> {
                 self.state
                     .failed(JsError::new("Seek must return a valid byte offset").into())
             })?;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Ok(pos as u64)
     }
 }
@@ -218,7 +213,6 @@ impl EntrySource for Source<'_> {
 /// # Errors
 /// Propagates callback exceptions and throws for invalid metadata, lengths or transfer counts.
 // wasm-bindgen consumes this array of exported Rust objects at the JS boundary.
-#[allow(clippy::needless_pass_by_value)]
 #[wasm_bindgen(js_name = encryptArchiveStream)]
 pub fn encrypt_archive_stream(
     entries: Vec<StreamEntry>,
@@ -240,6 +234,34 @@ pub fn encrypt_archive_stream(
     })
 }
 
+fn visit_entry<R: io::Read + ?Sized>(
+    state: &Callbacks,
+    visit: &Function,
+    path: &[u8],
+    size: u32,
+    reader: &mut R,
+) -> Result<(), JsValue> {
+    let path = state.bytes(path)?;
+    let write = visit.call2(&JsValue::UNDEFINED, path.as_ref(), &size.into())?;
+    if write.is_null() {
+        return Ok(());
+    }
+    let write = write
+        .dyn_ref::<Function>()
+        .ok_or_else(|| JsError::new("Entry visitor must return a writer or null"))?;
+    io::copy(reader, &mut Callback { function: write, state }).map_err(|err| state.transport_error(&err))?;
+    Ok(())
+}
+
+fn decode_error(err: DecodeError<JsValue>, state: &Callbacks) -> JsValue {
+    match err {
+        DecodeError::Visitor(err) => err,
+        DecodeError::Archive(err) => JsError::new(&err.to_string()).into(),
+        DecodeError::Io(err) => state.transport_error(&err),
+        DecodeError::WorkspaceTooSmall => JsError::new("Insufficient archive metadata workspace").into(),
+    }
+}
+
 /// Reads encrypted chunks synchronously. The visitor returns a plaintext writer or null to skip an entry.
 ///
 /// # Errors
@@ -255,60 +277,9 @@ pub fn decrypt_archive_stream(
             function: read,
             state: &state,
         },
-        |path, size, reader| {
-            let path = state.bytes(path)?;
-            let write = visit.call2(&JsValue::UNDEFINED, path.as_ref(), &size.into())?;
-            if write.is_null() {
-                return Ok(());
-            }
-            let write = write
-                .dyn_ref::<Function>()
-                .ok_or_else(|| JsError::new("Entry visitor must return a writer or null"))?;
-            io::copy(
-                reader,
-                &mut Callback {
-                    function: write,
-                    state: &state,
-                },
-            )
-            .map_err(|err| state.transport_error(&err))?;
-            Ok::<_, JsValue>(())
-        },
+        |path, size, reader| visit_entry(&state, visit, path, size, reader),
     )
-    .map_err(|err| match err {
-        DecodeError::Visitor(err) => err,
-        DecodeError::Archive(err) => JsError::new(&err.to_string()).into(),
-        DecodeError::Io(err) => state.transport_error(&err),
-        DecodeError::WorkspaceTooSmall => JsError::new("Insufficient archive metadata workspace").into(),
-    })
-}
-
-/// Consumes the entries and writes encrypted archive chunks synchronously to a seekable destination.
-///
-/// # Errors
-/// Propagates callback exceptions and throws for invalid metadata, lengths or transfer counts.
-#[allow(clippy::needless_pass_by_value)]
-#[wasm_bindgen(js_name = encryptArchiveSeek)]
-pub fn encrypt_archive_seek(
-    entries: Vec<StreamEntry>,
-    engine: Engine,
-    #[wasm_bindgen(unchecked_param_type = "ArchiveWrite")] write: &Function,
-    #[wasm_bindgen(unchecked_param_type = "ArchiveSeek")] seek: &Function,
-) -> Result<(), JsValue> {
-    let state = Callbacks::new()?;
-    rpgmad_lib::encrypt_seek(
-        entries.iter().map(|entry| Source(entry, &state)),
-        engine.into(),
-        &mut SeekCallback {
-            transfer: write,
-            seek,
-            state: &state,
-        },
-    )
-    .map_err(|err| match err {
-        EncodeError::Archive(err) => JsError::new(&err.to_string()).into(),
-        EncodeError::Io(err) => state.transport_error(&err),
-    })
+    .map_err(|err| decode_error(err, &state))
 }
 
 /// Reads encrypted chunks synchronously from a seekable source without recording VX Ace entries up-front.
@@ -328,30 +299,7 @@ pub fn decrypt_archive_seek(
             seek,
             state: &state,
         },
-        |path, size, reader| {
-            let path = state.bytes(path)?;
-            let write = visit.call2(&JsValue::UNDEFINED, path.as_ref(), &size.into())?;
-            if write.is_null() {
-                return Ok(());
-            }
-            let write = write
-                .dyn_ref::<Function>()
-                .ok_or_else(|| JsError::new("Entry visitor must return a writer or null"))?;
-            io::copy(
-                reader,
-                &mut Callback {
-                    function: write,
-                    state: &state,
-                },
-            )
-            .map_err(|err| state.transport_error(&err))?;
-            Ok::<_, JsValue>(())
-        },
+        |path, size, reader| visit_entry(&state, visit, path, size, reader),
     )
-    .map_err(|err| match err {
-        DecodeError::Visitor(err) => err,
-        DecodeError::Archive(err) => JsError::new(&err.to_string()).into(),
-        DecodeError::Io(err) => state.transport_error(&err),
-        DecodeError::WorkspaceTooSmall => JsError::new("Insufficient archive metadata workspace").into(),
-    })
+    .map_err(|err| decode_error(err, &state))
 }

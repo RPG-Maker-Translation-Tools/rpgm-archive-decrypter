@@ -1,6 +1,6 @@
 # rpgm-archive-decrypter
 
-`rpgm-archive-decrypter` extracts and creates encrypted archives of RPG Maker XP/VX/VXAce game engines. Faster and lighter than RPG Maker Decrypter. Built on [rpgmad-lib](..).
+`rpgm-archive-decrypter` extracts and creates encrypted archives of RPG Maker XP/VX/VXAce game engines.
 
 ## Installation
 
@@ -19,6 +19,8 @@ The file name can be omitted; the archive is found automatically: `rpgmad decryp
 Use `-o` to extract elsewhere (created if missing), and `-d` to extract only some files: `rpgmad decrypt -d "Data/Actors.rvdata2:Graphics/Titles/Title.png"`.
 
 Extracting skips files that already exist unless `--overwrite` (or `--force`) is given. Entries that can't be written, such as those with an unsafe or unusable name, or whose name matches an earlier entry ignoring case, are skipped with a warning. `rpgmad` exits with an error if an entry is not extracted. With `-d`, only the requested files count.
+
+Extraction refuses to overwrite the input archive, including through a hard link.
 
 Recognized extensions: `rgssad`, `rgss2a`, `rgss3a`.
 
@@ -40,11 +42,7 @@ File names are stored as UTF-8 unless `--encoding` says otherwise, e.g. `--encod
 
 `-o` takes an output archive path or an existing directory to put `Game.<ext>` into. The format limits archives to 4 GiB.
 
-If the archive already exists, `rpgmad` refuses to replace it unless `--overwrite` (or `--force`) is given.
-
-## GUI
-
-[rpgmdec](https://github.com/RPG-Maker-Translation-Tools/rpgmdec) provides the same functionality as `rpgmad` in a GUI.
+If the archive already exists, `rpgmad` refuses to replace it unless `--overwrite` (or `--force`) is given. Encryption skips any links to that archive in the input folders.
 
 ## Building
 
@@ -57,18 +55,3 @@ cargo build --release -p rpgmad
 ```
 
 The binary is `target/release/rpgmad` (`rpgmad.exe` on Windows).
-
-## Support
-
-[Me](https://github.com/savannstm), the maintainer of this project, is a poor college student from Eastern Europe.
-
-If you could, please consider supporting us through:
-
-- [Boosty](https://boosty.to/mcdeimos) (has lower fees)
-- [Ko-fi](https://ko-fi.com/savannstm)
-
-Even if you don't, we will still continue working on the project anyways.
-
-## License
-
-Licensed under [WTFPL](https://www.wtfpl.net/).

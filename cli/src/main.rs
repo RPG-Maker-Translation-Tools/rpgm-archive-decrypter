@@ -4,12 +4,12 @@ use clap::{
     builder::{NonEmptyStringValueParser, PossibleValuesParser},
 };
 use encoding_rs::Encoding;
-use rpgmad_lib::{ArchiveEntry, Engine, EntrySource, archive_size, decrypt_alloc, encrypt};
+use rpgmad_lib::{ArchiveEntry, Engine, EntrySource, archive_size, decrypt_seek_alloc, encrypt};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     ffi::OsStr,
     fs::{File, create_dir_all, read_dir, remove_file},
-    io::{self, BufReader, BufWriter, ErrorKind, Read, copy},
+    io::{self, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     time::Instant,
 };
@@ -168,22 +168,6 @@ fn fold_case(path: &str) -> String {
     folded
 }
 
-/// Whether two paths that differ at most in case lead to one file.
-#[cfg(unix)]
-fn is_same_file(first: &Path, second: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-
-    let (first, second) = (first.metadata()?, second.metadata()?);
-    Ok(first.dev() == second.dev() && first.ino() == second.ino())
-}
-
-/// Windows usually ignores case, but not in case-sensitive directories, nor for every pair `to_lowercase` joins, such
-/// as `ß` and `ẞ`. Resolving gives each file its name as stored on disk.
-#[cfg(not(unix))]
-fn is_same_file(first: &Path, second: &Path) -> io::Result<bool> {
-    Ok(first.canonicalize()? == second.canonicalize()?)
-}
-
 /// Whether `path` has an RPG Maker archive extension (`rgssad`, `rgss2a`, `rgss3a`). Case is ignored, as on Windows.
 fn is_archive(path: &Path) -> bool {
     path.extension()
@@ -268,7 +252,6 @@ fn execute_decrypt(
         bail!("Input path does not exist.");
     }
 
-    #[allow(clippy::or_fun_call)]
     // Path::new is free, so the eager unwrap_or costs nothing.
     let output_path = output_path.unwrap_or_else(|| {
         if input_path.is_file() {
@@ -291,9 +274,6 @@ fn execute_decrypt(
 
     let read_error = || format!("Failed to read {}", input_path.display());
     let mut archive_file = File::open(&input_path).with_context(read_error)?;
-    // Resolved, so that an entry pointing back at the archive is recognized however its path is spelled.
-    let input_archive = input_path.canonicalize().with_context(read_error)?;
-
     // Names match without case, as on Windows, and `\` works as a separator.
     // The value is whether any entry matched: several can, as archive names may differ only in case.
     let mut wanted_files: HashMap<String, bool> = wanted_files
@@ -307,8 +287,9 @@ fn execute_decrypt(
     let mut existing: usize = 0;
     let mut last_dir: Option<PathBuf> = None;
     let mut resolved_output: Option<PathBuf> = None;
+    let mut copy_buf = vec![0u8; 1 << 16];
 
-    decrypt_alloc(&mut archive_file, |entry_path, _size, payload| {
+    decrypt_seek_alloc(&mut archive_file, |entry_path, _size, payload| {
         // Never write a mangled name: it could collide with another entry and overwrite it.
         let Some(decoded) = encoding.decode_without_bom_handling_and_without_replacement(entry_path) else {
             eprintln!(
@@ -363,7 +344,7 @@ fn execute_decrypt(
         let output_file_path = resolved.join(&path);
 
         // The entry name comes from the archive, so it's escaped to keep control characters off the terminal.
-        let mut output = match create_output(&output_file_path, &input_archive, &mut last_dir, overwrite) {
+        let mut output = match create_output(&output_file_path, &input_path, &mut last_dir, overwrite) {
             Ok(Some(output)) => output,
             Ok(None) => {
                 existing += 1;
@@ -377,9 +358,16 @@ fn execute_decrypt(
             }
         };
 
-        // Copy straight from the archive: only one buffer is in memory at a time.
-        // `copy` moves 8 KiB at a time on its own, which is much slower for large files.
-        let copied = copy(&mut BufReader::with_capacity(1 << 16, payload), &mut output);
+        // Copy straight from the archive: one reused buffer avoids allocating per entry.
+        let copied = (|| -> io::Result<()> {
+            loop {
+                let count = payload.read(&mut copy_buf)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                output.write_all(&copy_buf[..count])?;
+            }
+        })();
         if let Err(error) = copied {
             drop(output);
             let _ = remove_file(&output_file_path);
@@ -690,8 +678,7 @@ fn execute_encrypt<'a>(
     // shortcut: no temp file. A failed run removes its partial archive, but a killed one can leave it, and then only
     // `--overwrite` replaces it. Upgrade: write to a temp file and rename it into place.
     let write_error = || format!("Failed to write {}", output_file.display());
-    let mut writer = BufWriter::new(File::create(&output_file).with_context(write_error)?);
-    // Reading a source file can fail here too, so this isn't only a write error. The writer is flushed by the library.
+    let mut writer = File::create(&output_file).with_context(write_error)?;
     let result = encrypt(&files, engine.library_engine(), &mut writer).with_context(encrypt_error);
     if result.is_err() {
         drop(writer);

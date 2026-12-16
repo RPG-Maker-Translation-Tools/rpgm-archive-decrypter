@@ -199,7 +199,6 @@ fn other_encoders(borrowed: &[ArchiveEntry], sources: &[Source], engine: Engine,
         "{engine}: encrypt_seek differs from encrypt_to_vec"
     );
 
-    #[allow(clippy::cast_possible_truncation)]
     let key = knobs.next() as u32;
     let mut storage = vec![MaybeUninit::new(0xAA); encoded.len() + knobs.below(4)];
     let archive = encrypt_with_key(borrowed, engine, &mut storage, key).unwrap();

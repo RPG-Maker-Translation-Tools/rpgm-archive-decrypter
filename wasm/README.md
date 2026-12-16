@@ -15,20 +15,26 @@ Serve the web build over HTTP and await its default initializer once before call
 
 The runtime must support WebAssembly SIMD and reference types.
 
-## Getting started
+## Usage
 
 - [Browser](examples/index.html) - Choose an entry and save it as a new VX Ace archive. Run `python -m http.server --bind 127.0.0.1 --directory wasm` and open [the example](http://127.0.0.1:8000/examples/).
-- [Node.js](examples/node.mjs) - Repack the first entry of a nonempty archive. Run `node wasm/examples/node.mjs Game.rgss3a selection.rgss3a`.
+- [Node.js](examples/basic.mjs) - Repack the first entry of a nonempty archive. Run `node wasm/examples/basic.mjs Game.rgss3a selection.rgss3a`.
 
-## API
+See the [examples](examples/README.md) and [tests](tests/README.md) for commands and required inputs.
 
-`engineFromExtension(extension)` returns `Engine.Older` for XP/VX, `Engine.Vxace` for VX Ace or `undefined`. Check raw path bytes with `isSafeEntryPath(path)` before extraction.
+### Read and extract entries
 
-- `decryptArchive(archive)` returns an array of `ArchiveEntry` objects with `path` and `data` byte arrays. `encryptArchive(entries, engine)` consumes the entries and returns a `Uint8Array`. Construct new entries with `new ArchiveEntry(path, data)`.
-- `decryptArchiveStream(read, visit)` calls `visit(path, size)` for each entry. Return a write callback or `null` to skip the payload. `decryptArchiveSeek(read, seek, visit)` also supports random access.
-- `encryptArchiveStream(entries, engine, write)` and `encryptArchiveSeek(entries, engine, write, seek)` consume `new StreamEntry(path, size, read)` objects and write the archive through callbacks.
+`decryptArchive` returns entries with byte paths. Check `isSafeEntryPath` before extracting. `encryptArchive(entries, engine)` consumes the supplied entries and returns a new byte array. Invalid archives throw an error.
 
-Callbacks are synchronous. An `ArchiveRead` callback receives `maxBytes` and returns a `Uint8Array` or an empty array at EOF. An `ArchiveWrite` callback accepts a chunk and returns the accepted byte count. An `ArchiveSeek` callback takes an offset and origin and returns the absolute position. `ArchiveVisit` selects the output for each entry. Invalid archives and transfer failures throw exceptions.
+### Pack files
+
+Choose the destination engine before passing entries to `encryptArchive`. See [packing a file](examples/pack.mjs). Validate names before [extracting to disk](examples/extract.mjs).
+
+### Stream an archive
+
+Use synchronous callbacks with `encryptArchiveStream` and `decryptArchiveStream`. For seekable input, `decryptArchiveSeek` can skip unread payloads. See [writing and reading a stream](examples/stream.mjs).
+
+The API is documented on its declarations in the generated `rpgmard_wasm.d.ts`.
 
 ## License
 

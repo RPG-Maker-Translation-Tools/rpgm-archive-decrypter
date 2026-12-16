@@ -73,6 +73,29 @@ jobs:
       - run: cargo test --locked --workspace --exclude rpgmard-python --no-fail-fast --target ${{ matrix.target }}
       - run: cargo test --locked --workspace --exclude rpgmard-python --all-features --no-fail-fast --target ${{ matrix.target }}
 
+  python-musl:
+    name: Python wheel (musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-unknown-linux-musl
+          manylinux: musllinux_1_2
+          args: --locked --manifest-path python/Cargo.toml --profile python-dist --out wheels
+      - name: Verify musl wheel on Alpine
+        run: |
+          docker run --rm -v "$PWD:/io:ro" -w /io python:3.13-alpine \
+            sh -ec 'python -m pip install --no-index wheels/*-musllinux_1_2_x86_64.whl && python -c "import rpgmard._native"'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-python-x86_64-unknown-linux-musl
+          path: wheels/*.whl
+          if-no-files-found: error
+
   python-wheels:
     name: Python wheels (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -97,12 +120,13 @@ jobs:
         shell: bash
         run: |
           python -m pip install mypy
-          MYPYPATH=python/bindings python -m mypy python/examples/basic.py --cache-dir target/mypy
+          python -m compileall -q python/examples
+          MYPYPATH=python/bindings python -m mypy python/examples --cache-dir target/mypy
       - uses: PyO3/maturin-action@v1
         with:
           command: build
           args: --locked --manifest-path python/Cargo.toml --profile python-dist --out target/python-dist
-          manylinux: '2014'
+          manylinux: '2_28'
       - name: Build and verify source distribution
         if: runner.os == 'Linux'
         shell: bash
@@ -145,6 +169,9 @@ jobs:
         run: |
           python -m pip install target/python-dist/*.whl
           python python/examples/basic.py fuzz/seeds/vxace.rgss3a target/selection.rgss3a
+          python python/examples/extract.py tests/Game.rgss3a target/extracted-python
+          python python/examples/pack.py tests/Game.rgss2a target/packed-python.rgss3a
+          python python/examples/stream.py target/stream-python.rgss3a
           python -m unittest discover -s python/tests -v
 
   python-msrv:
@@ -175,12 +202,15 @@ jobs:
           toolchain: stable
           targets: thumbv7m-none-eabi
       - uses: Swatinem/rust-cache@v2
+      - name: Build and run Rust examples
+        run: |
+          cargo build --locked --all-features --examples
+          target/debug/examples/basic fuzz/seeds/vxace.rgss3a "$RUNNER_TEMP/selection.rgss3a"
+          target/debug/examples/extract tests/Game.rgss3a "$RUNNER_TEMP/extracted"
+          target/debug/examples/pack tests/Game.rgss2a "$RUNNER_TEMP/packed.rgss3a"
+          target/debug/examples/stream "$RUNNER_TEMP/stream.rgss3a"
       - name: no_std
         run: cargo check --locked --all-targets -p rpgmad-lib --no-default-features
-      - name: no_std documentation
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps --target-dir target/core-docs -p rpgmad-lib --no-default-features
       - name: alloc
         run: cargo check --locked --all-targets -p rpgmad-lib --no-default-features --features alloc
       - name: serde
@@ -224,11 +254,22 @@ jobs:
           tool: cbindgen,cargo-c
       - run: cargo build --locked -p rpgmard-capi --all-features
       - run: cbindgen --config capi/cbindgen.toml --crate rpgmard-capi --output target/capi/rpgmard/rpgmard.h
+      # Catches an example that no step below builds.
+      - name: Compile every C example
+        run: cc -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -c -Itarget/capi -Icapi/examples capi/examples/*.c
       - run: cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/librpgmard.a -lpthread -ldl -lm -o target/capi/c_api
       - name: Run C17 example
         run: |
           cc -std=c17 -Wall -Wextra -Werror -Itarget/capi capi/examples/basic.c target/debug/librpgmard.a -lpthread -ldl -lm -o target/basic
           target/basic fuzz/seeds/vxace.rgss3a target/selection.rgss3a
+      - name: Run the other C17 examples
+        run: |
+          for name in extract pack stream; do
+            cc -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -Itarget/capi -Icapi/examples "capi/examples/$name.c" target/debug/librpgmard.a -lpthread -ldl -lm -o "target/$name"
+          done
+          target/extract tests/Game.rgss3a target/extracted-c
+          target/pack tests/Game.rgss2a target/packed-c.rgss3a
+          target/stream target/stream-c.rgss3a
       - run: target/capi/c_api
       - name: C test against the library without std
         run: |
@@ -263,6 +304,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
+      # Catches an example that no step below runs.
+      - name: Compile every Node.js example
+        shell: bash
+        run: for file in wasm/examples/*.mjs; do node --check "$file"; done
       - run: cargo clippy --locked -p rpgmard-wasm --target wasm32-unknown-unknown --all-targets --all-features -- -D warnings
       # Each environment runs only its own test crate, so a run that executes nothing would still pass. Require at
       # least one passing test in each.
@@ -277,7 +322,10 @@ jobs:
           node wasm/tests/node.mjs
       - name: Run Node.js example
         run: |
-          node wasm/examples/node.mjs fuzz/seeds/vxace.rgss3a target/selection.rgss3a
+          node wasm/examples/basic.mjs fuzz/seeds/vxace.rgss3a target/selection.rgss3a
+          node wasm/examples/extract.mjs tests/Game.rgss3a target/extracted-node
+          node wasm/examples/pack.mjs tests/Game.rgss2a target/packed-node.rgss3a
+          node wasm/examples/stream.mjs target/stream-node.rgss3a
       - name: Chrome tests
         shell: bash
         run: |

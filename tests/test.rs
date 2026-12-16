@@ -1,6 +1,3 @@
-// Borrowing arrays and `Vec`s is on purpose: it is the common way to call the generic functions.
-#![allow(clippy::needless_borrows_for_generic_args, clippy::pedantic, clippy::nursery)]
-
 mod common;
 
 #[cfg(all(feature = "alloc", not(miri)))]

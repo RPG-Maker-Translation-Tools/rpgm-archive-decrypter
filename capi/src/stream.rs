@@ -88,11 +88,8 @@ fn read_with(
 ) -> io::Result<usize> {
     let read = read.ok_or(io::ErrorKind::InvalidData)?;
     // SAFETY: the exported function's caller guarantees the callback and context remain valid.
-    let n = unsafe { read(context, buf.as_mut_ptr(), buf.len()) };
-    if n > buf.len() {
-        return Err(io::ErrorKind::Other.into());
-    }
-    Ok(n)
+    // The core rejects a count beyond the buffer, `SIZE_MAX` included.
+    Ok(unsafe { read(context, buf.as_mut_ptr(), buf.len()) })
 }
 
 fn write_with(
@@ -102,11 +99,7 @@ fn write_with(
 ) -> io::Result<usize> {
     let write = write.ok_or(io::ErrorKind::InvalidData)?;
     // SAFETY: the callback borrows the initialized buffer only for this call.
-    let n = unsafe { write(context, buf.as_ptr(), buf.len()) };
-    if n > buf.len() {
-        return Err(io::ErrorKind::Other.into());
-    }
-    Ok(n)
+    Ok(unsafe { write(context, buf.as_ptr(), buf.len()) })
 }
 
 fn seek_with(
@@ -158,6 +151,8 @@ impl EntrySource for Source<'_> {
 }
 
 /// Encrypts to a forward-only writer. Each payload reader is consumed once.
+///
+/// Needs over 8 KiB of stack without `std`, 32 KiB with it, plus what the callbacks use.
 /// # Safety
 /// The entries and paths must be initialized, immutable and readable for their specified lengths until return.
 /// A zero-length array or path may be null. Callbacks must be valid with their contexts, return at most the
@@ -201,21 +196,15 @@ unsafe extern "C" fn read_payload<R: io::Read>(context: *mut c_void, buf: *mut u
     if buf.is_null() || len > isize::MAX as usize {
         return usize::MAX;
     }
-    let mut scratch = mem::MaybeUninit::<[u8; 8192]>::uninit();
-    let limit = len.min(8192);
-    // SAFETY: the visitor uses the live reader exclusively. Only the requested prefix of `scratch` is zeroed before
-    // constructing `&mut [u8]`, and only the initialized prefix returned by Read is copied to the C output buffer.
+    // Bounds the zeroing when a caller offers a huge buffer and the stream reads short.
+    let len = len.min(1 << 16);
+    // SAFETY: the visitor uses the live reader exclusively, and `buf` is writable for `len` bytes, which are
+    // initialized before `&mut [u8]` is constructed.
     unsafe {
-        let ptr = scratch.as_mut_ptr().cast::<u8>();
-        ptr.write_bytes(0, limit);
+        buf.write_bytes(0, len);
         (&mut *context.cast::<R>())
-            .read(slice::from_raw_parts_mut(ptr, limit))
-            .ok()
-            .filter(|&n| n <= limit)
-            .map_or(usize::MAX, |n| {
-                core::ptr::copy_nonoverlapping(ptr, buf, n);
-                n
-            })
+            .read(slice::from_raw_parts_mut(buf, len))
+            .unwrap_or(usize::MAX)
     }
 }
 
@@ -227,6 +216,8 @@ fn borrowed_reader<R: io::Read>(reader: &mut R) -> RpgmardReader {
 }
 
 /// Decrypts from a forward-only reader. The visitor returns true on success. Unread payload is skipped.
+///
+/// Needs over 8 KiB of stack, plus what the callbacks use.
 /// # Safety
 /// Provide exclusive, initialized path bytes and zero-initialized record slots, disjoint from all callback state
 /// and buffers. Zero-length workspaces may be null. Callbacks and contexts must remain valid until return.
@@ -273,6 +264,8 @@ pub unsafe extern "C" fn rpgmard_decrypt_stream(
 }
 
 /// Decrypts from a seekable reader. Needs room only for the largest single path and zero records, even for VX Ace.
+///
+/// Needs over 16 KiB of stack, plus what the callbacks use.
 /// # Safety
 /// Same requirements as `rpgmard_decrypt_stream` without `records`, plus `reader.seek` must be valid, return true on
 /// success, and write the new absolute byte offset to `out_pos`.

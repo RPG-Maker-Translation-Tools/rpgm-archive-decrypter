@@ -7,7 +7,7 @@
 //! });
 //! ```
 
-use super::{Engine, TypedArrays, copy_array};
+use super::{Engine, copy_array};
 use js_sys::{Function, Uint8Array};
 use rpgmad_lib::{DecodeError, EncodeError, EntrySource};
 use std::{cell::RefCell, io};
@@ -51,10 +51,8 @@ impl StreamEntry {
         if !read.is_function() {
             return Err(JsError::new("Expected an entry read callback"));
         }
-        let too_large = || JsError::new("Entry path is too large");
-        let (path, len) = TypedArrays::new()?.view(path, too_large)?;
         Ok(Self {
-            path: copy_array(&path, len, too_large)?,
+            path: copy_array(path)?,
             size: size as u32,
             read,
         })
@@ -62,17 +60,11 @@ impl StreamEntry {
 }
 
 // The core's io::Error must be Send + Sync; JS exceptions stay on this synchronous call's stack.
+#[derive(Default)]
 struct Callbacks {
-    arrays: TypedArrays,
     exception: RefCell<Option<JsValue>>,
 }
 impl Callbacks {
-    fn new() -> Result<Self, JsError> {
-        Ok(Self {
-            arrays: TypedArrays::new()?,
-            exception: RefCell::new(None),
-        })
-    }
     fn failed(&self, exception: JsValue) -> io::Error {
         self.exception.replace(Some(exception));
         io::ErrorKind::Other.into()
@@ -82,11 +74,6 @@ impl Callbacks {
             .borrow()
             .clone()
             .unwrap_or_else(|| JsError::new(&err.to_string()).into())
-    }
-    fn bytes(&self, data: &[u8]) -> Result<Uint8Array, JsError> {
-        let array = self.arrays.allocate(u32::try_from(data.len())?)?;
-        array.copy_from(data);
-        Ok(array)
     }
 }
 
@@ -104,14 +91,11 @@ impl io::Read for Callback<'_> {
             .function
             .call1(&JsValue::UNDEFINED, &JsValue::from(limit))
             .map_err(|err| self.state.failed(err))?;
-        // view checks the intrinsic typed-array tag and constructs a plain view, including for cross-realm inputs.
-        let (array, len) = self
-            .state
-            .arrays
-            .view(value.unchecked_ref(), || JsError::new("Read result too large"))
-            .map_err(|err| self.state.failed(err.into()))?;
+        let array = value
+            .dyn_into::<Uint8Array>()
+            .map_err(|_| self.state.failed(JsError::new("Expected a Uint8Array").into()))?;
         let dst = buf[..limit as usize]
-            .get_mut(..len as usize)
+            .get_mut(..array.length() as usize)
             .ok_or_else(|| self.state.failed(JsError::new("Read exceeded requested size").into()))?;
         array.copy_to(dst);
         Ok(dst.len())
@@ -119,7 +103,7 @@ impl io::Read for Callback<'_> {
 }
 impl io::Write for Callback<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let bytes = self.state.bytes(buf).map_err(|err| self.state.failed(err.into()))?;
+        let bytes = Uint8Array::from(buf);
         let offered = f64::from(bytes.length());
         let value = self
             .function
@@ -154,28 +138,14 @@ impl io::Read for SeekCallback<'_> {
     }
 }
 impl io::Seek for SeekCallback<'_> {
+    // The core only seeks to offsets within the archive, far below where `f64` loses integers.
+    #[allow(clippy::cast_precision_loss)]
     fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-        const MAX_SAFE: u64 = (1u64 << 53) - 1;
         const MAX_SAFE_F64: f64 = 9_007_199_254_740_991.0;
         let (offset, whence) = match pos {
-            io::SeekFrom::Start(n) => {
-                if n > MAX_SAFE {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                (n as f64, 0u32)
-            }
-            io::SeekFrom::Current(n) => {
-                if n.unsigned_abs() > MAX_SAFE {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                (n as f64, 1u32)
-            }
-            io::SeekFrom::End(n) => {
-                if n.unsigned_abs() > MAX_SAFE {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                (n as f64, 2u32)
-            }
+            io::SeekFrom::Start(n) => (n as f64, 0u32),
+            io::SeekFrom::Current(n) => (n as f64, 1u32),
+            io::SeekFrom::End(n) => (n as f64, 2u32),
         };
         let value = self
             .seek
@@ -219,7 +189,7 @@ pub fn encrypt_archive_stream(
     engine: Engine,
     #[wasm_bindgen(unchecked_param_type = "ArchiveWrite")] write: &Function,
 ) -> Result<(), JsValue> {
-    let state = Callbacks::new()?;
+    let state = Callbacks::default();
     rpgmad_lib::encrypt(
         entries.iter().map(|entry| Source(entry, &state)),
         engine.into(),
@@ -241,7 +211,7 @@ fn visit_entry<R: io::Read + ?Sized>(
     size: u32,
     reader: &mut R,
 ) -> Result<(), JsValue> {
-    let path = state.bytes(path)?;
+    let path = Uint8Array::from(path);
     let write = visit.call2(&JsValue::UNDEFINED, path.as_ref(), &size.into())?;
     if write.is_null() {
         return Ok(());
@@ -271,7 +241,7 @@ pub fn decrypt_archive_stream(
     #[wasm_bindgen(unchecked_param_type = "ArchiveRead")] read: &Function,
     #[wasm_bindgen(unchecked_param_type = "ArchiveVisit")] visit: &Function,
 ) -> Result<(), JsValue> {
-    let state = Callbacks::new()?;
+    let state = Callbacks::default();
     rpgmad_lib::decrypt_alloc(
         &mut Callback {
             function: read,
@@ -292,7 +262,7 @@ pub fn decrypt_archive_seek(
     #[wasm_bindgen(unchecked_param_type = "ArchiveSeek")] seek: &Function,
     #[wasm_bindgen(unchecked_param_type = "ArchiveVisit")] visit: &Function,
 ) -> Result<(), JsValue> {
-    let state = Callbacks::new()?;
+    let state = Callbacks::default();
     rpgmad_lib::decrypt_seek_alloc(
         &mut SeekCallback {
             transfer: read,

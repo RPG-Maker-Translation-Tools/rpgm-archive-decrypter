@@ -35,14 +35,11 @@ Choose the destination engine and size the output with `rpgmard_encrypted_buffer
 
 Write with `rpgmard_encrypt_stream`. Use `rpgmard_decrypt_stream` for forward-only input or `rpgmard_decrypt_seek` to skip unread payloads by seeking. See [writing and reading a stream](examples/stream.c).
 
+These functions keep their buffers on the stack: `rpgmard_decrypt_stream` needs over 8 KiB, `rpgmard_decrypt_seek` over 16 KiB, and `rpgmard_encrypt_stream` over 8 KiB without `std` or 32 KiB with it. Your callbacks' own use comes on top.
+
 ### Runtime callbacks
 
 Build with `cargo build --release --no-default-features -p rpgmard-capi`. The library uses caller-provided buffers and needs no allocator.
-
-Call `rpgmard_set_allocator(host_alloc, host_free)` before any other library call to use a custom allocator in either build. It returns `true` once and `false` for a missing callback or repeated registration. With `std`, the system allocator is the default. Serialize registration and finish it before any thread uses the Rust global allocator. No allocations may be outstanding. Both callbacks must remain valid for the life of the process, work on every calling thread and never unwind or reenter the library.
-
-- `uint8_t *host_alloc(size_t size, size_t align)` (`RpgmardAllocFn`) returns at least `size` writable bytes aligned to `align`, or `NULL` on failure. Live allocations must not overlap.
-- `void host_free(uint8_t *ptr, size_t size, size_t align)` (`RpgmardFreeFn`) receives the original pointer, size and alignment.
 
 With `std`, `rpgmard_set_panic_handler` does nothing. Without `std`, pass a `void host_panic(void)` callback (`RpgmardPanicFn`) or `NULL` to restore the default. Synchronize handler changes with all library calls and other handler changes. Handlers must remain valid for the life of the process and never return, unwind or reenter the library. The default calls `abort()` on hosted targets and spins on bare metal (`target_os = "none"`).
 

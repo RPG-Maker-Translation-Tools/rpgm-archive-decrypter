@@ -17,15 +17,15 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Pinned, so that a new nightly can't break CI by itself: Miri and the sanitizers need components a nightly may lack.
-  # Bump it by hand when wanted, together with the one in fuzz.yml.
-  NIGHTLY: nightly-2026-12-05
+  CC: clang
+  CXX: clang++
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
 
 jobs:
   lint:
     name: Formatting and clippy
-    timeout-minutes: 20
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,8 +49,8 @@ jobs:
 
   test:
     name: Test (${{ matrix.target }})
-    timeout-minutes: 45
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -81,15 +81,21 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
       - uses: PyO3/maturin-action@v1
         with:
           target: x86_64-unknown-linux-musl
           manylinux: musllinux_1_2
-          args: --locked --manifest-path python/Cargo.toml --profile python-dist --out wheels
+          args: --locked --manifest-path python/Cargo.toml --profile python-dist --out wheels --auditwheel check
       - name: Verify musl wheel on Alpine
         run: |
+          python -m pip install abi3audit
+          abi3audit --strict --report wheels/*.whl
+          python python/tests/check_wheel.py wheels/*.whl
           docker run --rm -v "$PWD:/io:ro" -w /io python:3.13-alpine \
-            sh -ec 'python -m pip install --no-index wheels/*-musllinux_1_2_x86_64.whl && python -c "import rpgmard._native"'
+            sh -ec 'python -m pip install --no-index wheels/*-musllinux_1_2_x86_64.whl && python -I -m unittest discover -s python/tests -v'
       - uses: actions/upload-artifact@v7
         with:
           name: dist-python-x86_64-unknown-linux-musl
@@ -99,6 +105,7 @@ jobs:
   python-wheels:
     name: Python wheels (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -115,7 +122,7 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked -p rpgmard-python --all-targets -- -D warnings
+      - run: cargo clippy --locked -p rpgmard-python --all-targets --all-features -- -D warnings
       - name: Type-check the Python example
         shell: bash
         run: |
@@ -125,8 +132,14 @@ jobs:
       - uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --locked --manifest-path python/Cargo.toml --profile python-dist --out target/python-dist
+          args: --locked --manifest-path python/Cargo.toml --profile python-dist --out target/python-dist --auditwheel check
           manylinux: '2_28'
+      - name: Check stable ABI
+        shell: bash
+        run: |
+          python -m pip install abi3audit
+          abi3audit --strict --report target/python-dist/*.whl
+          python python/tests/check_wheel.py target/python-dist/*.whl
       - name: Build and verify source distribution
         if: runner.os == 'Linux'
         shell: bash
@@ -134,8 +147,8 @@ jobs:
           python -m pip install 'maturin>=1.16,<2'
           maturin sdist -m python/Cargo.toml --out target/python-dist
           python -m pip wheel --no-deps target/python-dist/*.tar.gz --wheel-dir target/sdist-wheel
-          python -m pip install --force-reinstall target/sdist-wheel/*.whl
-          python -m unittest discover -s python/tests
+          python -m pip install --no-index --force-reinstall target/sdist-wheel/*.whl
+          python -I -m unittest discover -s python/tests -v
       - uses: actions/upload-artifact@v7
         with:
           name: dist-python-${{ runner.os }}
@@ -148,6 +161,7 @@ jobs:
     name: Python ${{ matrix.python }} (${{ matrix.os }})
     needs: python-wheels
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -167,32 +181,17 @@ jobs:
       - name: Test installed wheel
         shell: bash
         run: |
-          python -m pip install target/python-dist/*.whl
+          python -m pip install --no-index target/python-dist/*.whl
           python python/examples/basic.py fuzz/seeds/vxace.rgss3a target/selection.rgss3a
           python python/examples/extract.py tests/Game.rgss3a target/extracted-python
           python python/examples/pack.py tests/Game.rgss2a target/packed-python.rgss3a
           python python/examples/stream.py target/stream-python.rgss3a
-          python -m unittest discover -s python/tests -v
-
-  python-msrv:
-    name: Python MSRV (1.85)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.10'
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: '1.85'
-      - run: cargo check --locked -p rpgmard-python
+          python -I -m unittest discover -s python/tests -v
 
   features:
     name: Feature builds
-    timeout-minutes: 30
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -202,6 +201,25 @@ jobs:
           toolchain: stable
           targets: thumbv7m-none-eabi
       - uses: Swatinem/rust-cache@v2
+      - name: no_std
+        run: |
+          cargo check --locked --all-targets -p rpgmad-lib --no-default-features
+          cargo test --locked -p rpgmad-lib --no-default-features --lib
+      - name: alloc
+        run: cargo check --locked --all-targets -p rpgmad-lib --no-default-features --features alloc
+      - run: cargo build --locked -p rpgmard-capi --lib --no-default-features --target thumbv7m-none-eabi
+
+  examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build and run Rust examples
         run: |
           cargo build --locked --all-features --examples
@@ -209,21 +227,15 @@ jobs:
           target/debug/examples/extract tests/Game.rgss3a "$RUNNER_TEMP/extracted"
           target/debug/examples/pack tests/Game.rgss2a "$RUNNER_TEMP/packed.rgss3a"
           target/debug/examples/stream "$RUNNER_TEMP/stream.rgss3a"
-      - name: no_std
-        run: cargo check --locked --all-targets -p rpgmad-lib --no-default-features
-      - name: alloc
-        run: cargo check --locked --all-targets -p rpgmad-lib --no-default-features --features alloc
-      - name: serde
-        run: cargo test --no-fail-fast --locked -p rpgmad-lib --features serde
-      - name: serde without std
-        run: cargo check --locked -p rpgmad-lib --no-default-features --features serde --target thumbv7m-none-eabi
-      - run: cargo build --locked -p rpgmard-capi --lib --no-default-features --target thumbv7m-none-eabi
 
   msrv:
     name: MSRV (1.85)
-    timeout-minutes: 30
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -236,11 +248,15 @@ jobs:
       - run: cargo check --locked -p rpgmad-lib --lib --no-default-features
       - run: cargo check --locked -p rpgmard-capi --lib --no-default-features
       - run: cargo check --locked -p rpgmard-wasm --lib --target wasm32-unknown-unknown
+      - run: cargo check --locked -p rpgmard-python
+      # The CLI declares a newer rust-version (let chains).
+      - run: rustup toolchain install 1.88 --profile minimal
+      - run: cargo +1.88 check --locked -p rpgmad
 
   c-api:
     name: C API test
-    timeout-minutes: 30
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -255,17 +271,25 @@ jobs:
       - run: cargo build --locked -p rpgmard-capi --all-features
       - run: cbindgen --config capi/cbindgen.toml --crate rpgmard-capi --output target/capi/rpgmard/rpgmard.h
       # Catches an example that no step below builds.
+      - name: Verify C example coverage
+        run: |
+          for file in capi/examples/*.c; do
+            case "$(basename "$file" .c)" in
+              basic|extract|pack|stream) ;;
+              *) echo "Uncovered C example: $file"; exit 1 ;;
+            esac
+          done
       - name: Compile every C example
-        run: cc -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -c -Itarget/capi -Icapi/examples capi/examples/*.c
-      - run: cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/librpgmard.a -lpthread -ldl -lm -o target/capi/c_api
+        run: clang -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -c -Itarget/capi -Icapi/examples capi/examples/*.c
+      - run: clang -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/librpgmard.a -lpthread -ldl -lm -o target/capi/c_api
       - name: Run C17 example
         run: |
-          cc -std=c17 -Wall -Wextra -Werror -Itarget/capi capi/examples/basic.c target/debug/librpgmard.a -lpthread -ldl -lm -o target/basic
+          clang -std=c17 -Wall -Wextra -Werror -Itarget/capi capi/examples/basic.c target/debug/librpgmard.a -lpthread -ldl -lm -o target/basic
           target/basic fuzz/seeds/vxace.rgss3a target/selection.rgss3a
       - name: Run the other C17 examples
         run: |
           for name in extract pack stream; do
-            cc -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -Itarget/capi -Icapi/examples "capi/examples/$name.c" target/debug/librpgmard.a -lpthread -ldl -lm -o "target/$name"
+            clang -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -Itarget/capi -Icapi/examples "capi/examples/$name.c" target/debug/librpgmard.a -lpthread -ldl -lm -o "target/$name"
           done
           target/extract tests/Game.rgss3a target/extracted-c
           target/pack tests/Game.rgss2a target/packed-c.rgss3a
@@ -274,20 +298,20 @@ jobs:
       - name: C test against the library without std
         run: |
           cargo build --locked -p rpgmard-capi --no-default-features
-          cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/librpgmard.a -o target/capi/c_api_nostd
+          clang -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/librpgmard.a -o target/capi/c_api_nostd
           target/capi/c_api_nostd
       - name: C test against the installed library
         run: |
           PREFIX="$PWD/target/prefix"
           cargo cinstall --locked -p rpgmard-capi --prefix="$PREFIX" --libdir="$PREFIX/lib"
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags rpgmard) capi/tests/c_api.c $(pkg-config --libs rpgmard) -o target/capi/c_api_installed
+          clang -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags rpgmard) capi/tests/c_api.c $(pkg-config --libs rpgmard) -o target/capi/c_api_installed
           LD_LIBRARY_PATH="$PREFIX/lib" target/capi/c_api_installed
 
   wasm:
     name: WASM tests
-    timeout-minutes: 30
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -314,6 +338,7 @@ jobs:
       - name: Node.js tests
         shell: bash
         run: |
+          set -o pipefail
           wasm-pack test --node wasm --locked --all-features 2>&1 | tee node.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' node.log
       - name: JavaScript package smoke test
@@ -329,6 +354,7 @@ jobs:
       - name: Chrome tests
         shell: bash
         run: |
+          set -o pipefail
           wasm-pack test --headless --chrome wasm --locked --all-features 2>&1 | tee chrome.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' chrome.log
       - name: Release build
@@ -354,8 +380,8 @@ jobs:
 
   dist:
     name: C library (${{ matrix.target }})
-    timeout-minutes: 30
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -409,7 +435,7 @@ jobs:
   miri:
     name: Miri
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 40
     env:
       # The fixture tests read archives from the source tree, which Miri's isolation forbids.
       MIRIFLAGS: -Zmiri-disable-isolation
@@ -419,6 +445,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # Pinned, so that a new nightly can't break CI by itself: Miri and the sanitizers need components a nightly may lack.
+      # Bump .github/nightly by hand when wanted; fuzz.yml reads the same file.
+      - run: echo "NIGHTLY=$(cat .github/nightly)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: ${{ env.NIGHTLY }}
@@ -429,12 +458,13 @@ jobs:
 
   asan:
     name: AddressSanitizer
-    timeout-minutes: 60
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - run: echo "NIGHTLY=$(cat .github/nightly)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: ${{ env.NIGHTLY }}
@@ -459,14 +489,16 @@ jobs:
           cbindgen --config capi/cbindgen.toml --crate rpgmard-capi --output target/capi/rpgmard/rpgmard.h
           clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -Itarget/capi capi/tests/c_api.c target/x86_64-unknown-linux-gnu/debug/librpgmard.a -lpthread -ldl -lm -o target/capi/c_api_asan
           target/capi/c_api_asan
-          cargo build -Zbuild-std=core --locked --target x86_64-unknown-linux-gnu --no-default-features -p rpgmard-capi --target-dir target/nostd-asan
+          cargo build -Zbuild-std=core,alloc --locked --target x86_64-unknown-linux-gnu --no-default-features -p rpgmard-capi --target-dir target/nostd-asan
           clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -Itarget/capi capi/tests/c_api.c target/nostd-asan/x86_64-unknown-linux-gnu/debug/librpgmard.a -o target/capi/c_api_nostd_asan
           target/capi/c_api_nostd_asan
 
   cli-dist:
     name: CLI (${{ matrix.target }})
-    timeout-minutes: 45
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && startsWith(github.event.head_commit.message, 'Release v')
+    needs: lint
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     env:
       CARGO_ABOUT_TAG: '0.9.3'
     strategy:
@@ -543,10 +575,11 @@ jobs:
   docs:
     name: Rustdoc (${{ matrix.features || 'default' }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        features: ["", "--all-features", "--no-default-features", "--no-default-features --features alloc", "--no-default-features --features serde"]
+        features: ["", "--all-features", "--no-default-features", "--no-default-features --features alloc"]
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
@@ -563,6 +596,7 @@ jobs:
   capi-docs:
     name: C binding docs (${{ matrix.features || 'default' }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -580,12 +614,9 @@ jobs:
       - run: cargo doc --locked --no-deps --target-dir target/capi-docs -p rpgmard-capi ${{ matrix.features }}
 
   wasm-docs:
-    name: Wasm binding docs (${{ matrix.features || 'default' }})
+    name: Wasm binding docs
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        features: ["", "--features rpgmad-lib/serde"]
+    timeout-minutes: 15
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
@@ -597,7 +628,7 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo doc --locked --no-deps --target wasm32-unknown-unknown -p rpgmard-wasm ${{ matrix.features }}
+      - run: cargo doc --locked --no-deps --target-dir target/wasm-docs --target wasm32-unknown-unknown -p rpgmard-wasm
 
   tsan:
     runs-on: ubuntu-24.04
@@ -609,6 +640,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - run: echo "NIGHTLY=$(cat .github/nightly)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: ${{ env.NIGHTLY }}

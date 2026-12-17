@@ -31,7 +31,6 @@ cargo add rpgmad-lib
 | _(none)_ | In-place, buffer and streaming decryption and encryption on caller-owned storage. `no_std`, no allocator. |
 | `alloc` | `decrypt_alloc`, `decrypt_seek_alloc` and `encrypt_to_vec`. |
 | `std` _(default)_ | `alloc` plus `std::io` streams. |
-| `serde` | Serialization for the error types. |
 
 ## Usage
 
@@ -62,6 +61,8 @@ Entry paths are raw bytes in whatever encoding the game used, often Shift JIS in
 ### Streaming
 
 `decrypt_seek` only needs space for the longest path. A forward-only VX Ace reader retains the entry table. The visitor can stop reading a payload early and the decoder skips the rest. A later failure can leave partial output.
+
+The stream functions keep their buffers on the stack, so size small thread stacks accordingly: `decrypt` needs over 8 KiB, `decrypt_seek` over 16 KiB, and `encrypt` over 8 KiB without `std` or 32 KiB with it. Your callbacks' own use comes on top.
 
 ## Support
 

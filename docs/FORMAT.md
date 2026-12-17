@@ -263,8 +263,8 @@ decoders can report different offsets and deliver earlier entries before a later
 ### The VX Ace content-order rule (library policy)
 
 Each payload must start after the four-byte terminator. This crate also requires disjoint payloads in table order
-so it can decrypt them in place and return independent slices. The in-memory decoder validates the entire
-table, including its terminator, before reporting content range errors in table order.
+so it can decrypt them in place and return independent slices. The decoders check each range as they read the
+table, so an archive with several faults reports the first one found.
 
 The in-memory decoder checks the first content offset against `table_end + 4`. For each later entry, its
 offset must be at least the end of the previous payload. A violation reports `Corrupt` at that entry's record

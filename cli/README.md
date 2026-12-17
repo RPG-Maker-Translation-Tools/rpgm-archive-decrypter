@@ -20,8 +20,6 @@ Use `-o` to extract elsewhere (created if missing), and `-d` to extract only som
 
 Extracting skips files that already exist unless `--overwrite` (or `--force`) is given. Entries that can't be written, such as those with an unsafe or unusable name, or whose name matches an earlier entry ignoring case, are skipped with a warning. `rpgmad` exits with an error if an entry is not extracted. With `-d`, only the requested files count.
 
-Extraction refuses to overwrite the input archive, including through a hard link.
-
 Recognized extensions: `rgssad`, `rgss2a`, `rgss3a`.
 
 If a directory contains several archives, `rpgmad` warns, lists them and uses the first by name; the one in use is always printed. Pass the archive path to `-i` to choose.
@@ -42,7 +40,7 @@ File names are stored as UTF-8 unless `--encoding` says otherwise, e.g. `--encod
 
 `-o` takes an output archive path or an existing directory to put `Game.<ext>` into. The format limits archives to 4 GiB.
 
-If the archive already exists, `rpgmad` refuses to replace it unless `--overwrite` (or `--force`) is given. Encryption skips any links to that archive in the input folders.
+If the archive already exists, `rpgmad` refuses to replace it unless `--overwrite` (or `--force`) is given.
 
 ## Building
 

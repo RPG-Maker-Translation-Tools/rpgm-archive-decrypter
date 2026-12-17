@@ -620,7 +620,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rpgmad"
-version = "8.2.0"
+version = "9.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -631,13 +631,11 @@ dependencies = [
 
 [[package]]
 name = "rpgmad-lib"
-version = "8.2.0"
+version = "9.0.0"
 dependencies = [
  "encoding_rs",
  "marshal-rs",
  "proptest",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -651,14 +649,14 @@ dependencies = [
 
 [[package]]
 name = "rpgmard-capi"
-version = "8.2.0"
+version = "9.0.0"
 dependencies = [
  "rpgmad-lib",
 ]
 
 [[package]]
 name = "rpgmard-python"
-version = "8.2.0"
+version = "9.0.0"
 dependencies = [
  "pyo3",
  "rpgmad-lib",
@@ -666,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "rpgmard-wasm"
-version = "8.2.0"
+version = "9.0.0"
 dependencies = [
  "js-sys",
  "rpgmad-lib",

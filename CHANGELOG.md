@@ -1,45 +1,61 @@
-## 8.2.0 [Unreleased]
-
-### Removed
-
-- C API: Removed seek-specific encryption. Use `rpgmard_encrypt_stream` with `RpgmardWriter` instead.
-- WASM: Removed seek-specific encryption. Use `encryptArchiveStream` instead.
-- Python: Removed seek-specific encryption. Use `encrypt` without `seekable` instead.
-- Python: Removed `read_exact` and `write_all` helpers.
+## 9.0.0 [Unreleased]
 
 ### Changed
 
-- `rpgmad decrypt` now reuses a single 64 KiB buffer across entries.
-- Rust `encrypt_seek` now uses the same metadata passes as `encrypt`.
+- With `std`, `encrypt` now writes in 32 KiB chunks instead of 8 KiB, which packs archives faster. This applies to the C, Python and WASM bindings too.
+- `DecodeError` and `EncodeError` no longer return the error they display as their `source()`, so error chains don't repeat it.
+- `EncryptError::ChangedEntries` is now returned only when a payload or the total size doesn't match. Entries that are reordered or swapped between passes are no longer detected.
+- A VX Ace archive with several faults now reports the first one found.
 - `decrypt_seek` and `decrypt_seek_alloc` now skip unread payloads by seeking instead of reading them.
+- Python: `decrypt_in_place` now returns a `list` of entries instead of an `Entries` iterator, and `Entries` is removed. `encrypt_to_bytes` and `encrypt_into` no longer copy `bytes` entries.
+
+### Removed
+
+- Removed `encrypt_seek`. Use `encrypt` instead.
+- Removed the `serde` feature and dependency. Use the errors' `Display` output to serialize them.
 
 ### Fixed
 
-- `rpgmad encrypt` now reports errors writing the last block of an archive.
-- `rpgmad` recognizes hard links to the archive when extracting or replacing it.
-- Rust `encrypt_seek` now checks archive limits before writing.
+- C: `rpgmard_encrypt` and `rpgmard_encrypted_buffer_size` now reject an entry with a null `path` or `data` and a non-zero length, and `rpgmard_encrypt` an `out_buffer_len` above `isize::MAX`, instead of crashing.
+- A cut-off archive now reports `Truncated` at the start of the payload, also when the entry visitor was reading it.
+- `encrypt` now returns `ChangedEntries` when entry sizes change between passes over a VX Ace archive.
+- `decrypt_seek` and `decrypt_seek_alloc` no longer re-read the VX Ace entry table for every entry.
 - `decrypt_seek` and `decrypt_seek_alloc` now reject VX Ace payloads starting inside the four-byte table terminator before invoking the entry visitor.
-- Rust `encrypt` and `encrypt_seek` now reject VX Ace entry iterators that swap entry sizes between passes with `EncryptError::ChangedEntries`.
+
+### C API
+
+- Callers must synchronize panic handler changes with library use.
+- `rpgmard_set_panic_handler` now accepts `NULL` to reset the panic handler to the default behavior.
+- The streaming payload reader now reads straight into your buffer, up to 64 KiB per call.
+- Removed seek-specific encryption. Use `rpgmard_encrypt_stream` with `RpgmardWriter` instead.
 
 ### WASM
 
 - Re-exported `decrypt_archive_seek` from `rpgmard-wasm`.
-
-### C API
-
-- Callers must synchronize allocator registration and panic handler changes with library use.
-- Added `rpgmard_set_allocator(alloc, free)` in both builds. Caller-owned buffer operations still need no allocator.
-- `rpgmard_set_panic_handler` in C now accepts `NULL` to reset the panic handler to the default behavior.
-- The C streaming payload reader only zeroes the requested chunk prefix.
+- Inputs are no longer protected against overridden typed-array properties. Stream read callbacks must return a `Uint8Array` from the same realm.
+- Removed seek-specific encryption. Use `encryptArchiveStream` instead.
 
 ### Python
 
 - `Payload.read` now caps per-read allocations to 64 KiB.
+- `Payload.read` now accepts `None` (matching `io.RawIOBase`).
+- `encrypt` no longer copies every entry's data before writing.
+- `encrypted_buffer_size` no longer copies entry payloads.
+- `encrypt_to_bytes` and `encrypt_into` no longer copy `bytes` payloads, and `encrypt_to_bytes` builds the returned `bytes` directly.
+- Removed seek-specific encryption. Use `encrypt` without `seekable` instead.
+- Removed `read_exact` and `write_all` helpers.
+- `encrypted_buffer_size` and `ArchiveEntry.size` now count bytes, not items, of a `memoryview` with wider items.
 - `encrypt` now closes streams returned by `EntrySource.open`.
 - `DecodeError` now sets `kind = "Archive"` when wrapping an `ExtractError`.
-- `encrypted_buffer_size` no longer copies entry payloads.
-- `Payload.read` now accepts `None` (matching `io.RawIOBase`).
-- `Payload.read` now uses a stack buffer for reads up to 8 KiB.
+
+### CLI
+
+- `rpgmad decrypt` now reuses a single 64 KiB buffer across entries.
+- `rpgmad` no longer handles links: `encrypt` leaves out linked files and folders inside the packed folders.
+- `rpgmad encrypt` now fails when listed folders spelled in different case reach the same file, e.g. `graphics/pictures` beside `Graphics`.
+- `rpgmad encrypt` now reports errors writing the last block of an archive.
+- `rpgmad` now keeps the existing file when replacing it with `--overwrite` fails.
+- `rpgmad decrypt` now reports a missing requested file by the name you typed.
 
 ## 8.1.0
 

@@ -36,6 +36,8 @@ fn decode_in_memory(data: &[u8]) -> Option<Entries> {
 }
 
 // Both decoders must give the reference's answer: the same entries, or a rejection.
+#[allow(clippy::needless_borrows_for_generic_args)]
+#[allow(clippy::redundant_clone)]
 fn check_decoders(data: &[u8]) -> Result<(), TestCaseError> {
     let expected = reference(data);
     let decoded = decode_in_memory(data);
@@ -49,6 +51,15 @@ fn check_decoders(data: &[u8]) -> Result<(), TestCaseError> {
         };
         let mut entries = Vec::new();
         let result = rpgmad_lib::decrypt_alloc(&mut input, |path, _, reader| {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(reader, &mut bytes)?;
+            entries.push((path.to_vec(), bytes));
+            Ok::<_, std::io::Error>(())
+        });
+        prop_assert_eq!(result.ok().map(|()| entries), expected.clone());
+
+        let mut entries = Vec::new();
+        let result = rpgmad_lib::decrypt_seek_alloc(&mut std::io::Cursor::new(data), |path, _, reader| {
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(reader, &mut bytes)?;
             entries.push((path.to_vec(), bytes));

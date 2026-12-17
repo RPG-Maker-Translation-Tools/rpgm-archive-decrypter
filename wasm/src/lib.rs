@@ -4,10 +4,11 @@
 //! const entries = api.decryptArchive(bytes);
 //! const packed = api.encryptArchive(entries, api.Engine.Vxace);
 //! ```
+#![allow(clippy::float_cmp, clippy::missing_const_for_fn, clippy::needless_pass_by_value)]
 
-use js_sys::{Array, Function, Object, Symbol, Uint8Array};
+use js_sys::Uint8Array;
 use rpgmad_lib::{ArchiveEntry as InnerArchiveEntry, Engine as InnerEngine};
-use std::io;
+use std::{collections::TryReserveError, io};
 use wasm_bindgen::prelude::*;
 
 mod stream;
@@ -67,19 +68,7 @@ pub fn is_safe_entry_path(path: &[u8]) -> bool {
 #[wasm_bindgen(js_name = isSafeEntryPath)]
 #[must_use]
 pub fn is_safe_entry_path_js(path: &Uint8Array) -> bool {
-    // Resolved once, since it costs more than checking a path and callers check every entry.
-    thread_local! {
-        static ARRAYS: Option<TypedArrays> = TypedArrays::new().ok();
-    }
-    let too_large = || JsError::new("Entry path is too large for wasm memory");
-    ARRAYS.with(|arrays| {
-        arrays.as_ref().is_some_and(|arrays| {
-            arrays
-                .view(path, too_large)
-                .and_then(|(path, size)| copy_array(&path, size, too_large))
-                .is_ok_and(|path| is_safe_entry_path(&path))
-        })
-    })
+    copy_array(path).is_ok_and(|path| is_safe_entry_path(&path))
 }
 
 /// A single file of an archive.
@@ -99,113 +88,15 @@ impl ArchiveEntry {
     pub fn new(path: Uint8Array, data: Uint8Array) -> Self {
         Self { path, data }
     }
-
-    // Overrides the generated `free`, being later in the JavaScript class. On a consumed entry both throw from inside
-    // wasm, but the generated one has taken stack by then, which is never given back.
-    #[wasm_bindgen(js_name = free, skip_typescript)]
-    pub fn free_js(self) {}
 }
 
-// The JavaScript calls that can throw. wasm-bindgen 0.2.130 never frees the table slot of a `catch` import's return value
-// when it throws, unless that value is an `Option`: then a slot is only taken for a value that exists.
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(catch, js_namespace = Reflect, js_name = construct)]
-    fn try_construct(constructor: &Function, arguments: &Array) -> Result<Option<Uint8Array>, JsValue>;
-
-    #[wasm_bindgen(catch, js_namespace = Reflect, js_name = get)]
-    fn try_get(target: &JsValue, key: &JsValue) -> Result<Option<JsValue>, JsValue>;
-
-    #[wasm_bindgen(catch, js_namespace = Reflect, js_name = getOwnPropertyDescriptor)]
-    fn try_get_descriptor(target: &Object, key: &JsValue) -> Result<Option<JsValue>, JsValue>;
-
-    /// A [`Function`], redeclared because methods can only be added to a local type.
-    type Getter;
-
-    #[wasm_bindgen(catch, method, js_name = call)]
-    fn try_call(getter: &Getter, this: &JsValue) -> Result<Option<JsValue>, JsValue>;
-}
-
-/// `new constructor(...arguments)`, or [`None`] if it throws.
-fn construct(constructor: &Function, arguments: &Array) -> Option<Uint8Array> {
-    try_construct(constructor, arguments).ok().flatten()
-}
-
-/// `Reflect.get`, where `undefined` and `null` are both `undefined`.
-fn get(target: &JsValue, key: &str) -> Result<JsValue, JsValue> {
-    try_get(target, &JsValue::from_str(key)).map(Option::unwrap_or_default)
-}
-
-/// `getter.call(this)`, where `undefined` and `null` are both `undefined`.
-fn call(getter: &Function, this: &JsValue) -> Result<JsValue, JsValue> {
-    getter
-        .unchecked_ref::<Getter>()
-        .try_call(this)
-        .map(Option::unwrap_or_default)
-}
-
-// Resolve accessors on %TypedArray%.prototype so subclasses cannot override how we measure or slice inputs.
-struct TypedArrays {
-    constructor: Function,
-    tag: Function,
-    length: Function,
-    byte_offset: Function,
-    buffer: Function,
-}
-
-impl TypedArrays {
-    fn new() -> Result<Self, JsError> {
-        let error = |_| JsError::new("Could not access built-in typed-array operations");
-        let constructor = get(&js_sys::global(), "Uint8Array")
-            .and_then(JsCast::dyn_into::<Function>)
-            .map_err(error)?;
-        // Not taken from a new array: a constructor that throws here would skip Rust's destructors.
-        let prototype = get(&constructor, "prototype")
-            .and_then(JsCast::dyn_into::<Object>)
-            .map_err(error)?;
-        let prototype = Object::get_prototype_of(prototype.as_ref());
-        let getter = |key: &JsValue| {
-            let property = try_get_descriptor(&prototype, key)?.unwrap_or_default();
-            get(&property, "get")?.dyn_into::<Function>()
-        };
-        Ok(Self {
-            constructor,
-            tag: getter(Symbol::to_string_tag().as_ref()).map_err(error)?,
-            length: getter(&JsValue::from_str("length")).map_err(error)?,
-            byte_offset: getter(&JsValue::from_str("byteOffset")).map_err(error)?,
-            buffer: getter(&JsValue::from_str("buffer")).map_err(error)?,
-        })
-    }
-
-    fn view(&self, array: &Uint8Array, too_large: impl FnOnce() -> JsError) -> Result<(Uint8Array, u32), JsError> {
-        let unreadable = || JsError::new("Expected a readable typed array");
-        let error = |_| unreadable();
-        if call(&self.tag, array).map_err(error)? != JsValue::from_str("Uint8Array") {
-            return Err(JsError::new("Expected a Uint8Array"));
-        }
-        let length = call(&self.length, array).map_err(error)?;
-        let size = length.as_f64().filter(|&size| size <= f64::from(u32::MAX));
-        let size = size.ok_or_else(too_large)? as u32;
-        let buffer = call(&self.buffer, array).map_err(error)?;
-        let offset = call(&self.byte_offset, array).map_err(error)?;
-        let view = construct(&self.constructor, &Array::of3(&buffer, &offset, &length)).ok_or_else(unreadable)?;
-        Ok((view, size))
-    }
-}
-
-fn copy_array(array: &Uint8Array, size: u32, too_large: impl FnOnce() -> JsError) -> Result<Vec<u8>, JsError> {
-    let size = size as usize;
+fn copy_array(array: &Uint8Array) -> Result<Vec<u8>, TryReserveError> {
+    let size = array.length() as usize;
     let mut buffer = Vec::new();
-    buffer.try_reserve_exact(size).map_err(|_| too_large())?;
-    if array.length() as usize != size {
-        return Err(JsError::new("Typed array length changed while preparing the input"));
-    }
-    if size != 0 {
-        let bytes = array.copy_to_uninit(&mut buffer.spare_capacity_mut()[..size]);
-        let initialized = bytes.len();
-        // SAFETY: the typed-array copy initialized exactly this prefix of the reserved storage.
-        unsafe { buffer.set_len(initialized) };
-    }
+    buffer.try_reserve_exact(size)?;
+    array.copy_to_uninit(&mut buffer.spare_capacity_mut()[..size]);
+    // SAFETY: the copy initialized all `size` reserved bytes, as it panics on a length mismatch.
+    unsafe { buffer.set_len(size) };
     Ok(buffer)
 }
 
@@ -270,42 +161,26 @@ impl rpgmad_lib::EntrySource for Source {
     }
 }
 
-impl TypedArrays {
-    fn allocate(&self, size: u32) -> Result<Uint8Array, JsError> {
-        construct(&self.constructor, &Array::of1(&size.into()))
-            .filter(|array| array.length() == size)
-            .ok_or_else(|| JsError::new("Could not allocate archive output"))
-    }
-}
-
 /// Streams archive contents into independent JavaScript arrays.
 ///
 /// # Errors
 /// Throws on invalid input, a malformed archive or insufficient storage.
 #[wasm_bindgen(js_name = decryptArchive)]
 pub fn decrypt_archive(archive: &Uint8Array) -> Result<Vec<ArchiveEntry>, JsError> {
-    let arrays = TypedArrays::new()?;
-    let (archive, length) = arrays.view(archive, || JsError::new("Archive is too large"))?;
+    let length = archive.length();
     let mut entries = Vec::new();
-    let result = rpgmad_lib::decrypt_alloc(
-        &mut ArrayStream {
-            array: &archive,
-            pos: 0,
-        },
-        |name, size, reader| {
-            // Draining this impossible payload reports the archive's truncation offset.
-            if size > length {
-                return Ok(());
-            }
-            let data = arrays.allocate(size)?;
-            io::copy(reader, &mut ArrayStream { array: &data, pos: 0 })?;
-            let path = arrays.allocate(u32::try_from(name.len())?)?;
-            path.copy_from(name);
-            entries.try_reserve(1)?;
-            entries.push(ArchiveEntry { path, data });
-            Ok::<_, JsError>(())
-        },
-    );
+    let result = rpgmad_lib::decrypt_alloc(&mut ArrayStream { array: archive, pos: 0 }, |name, size, reader| {
+        // Draining this impossible payload reports the archive's truncation offset.
+        if size > length {
+            return Ok(());
+        }
+        let data = Uint8Array::new_with_length(size);
+        io::copy(reader, &mut ArrayStream { array: &data, pos: 0 })?;
+        let path = Uint8Array::from(name);
+        entries.try_reserve(1)?;
+        entries.push(ArchiveEntry { path, data });
+        Ok::<_, JsError>(())
+    });
     result.map_err(|err| match err {
         rpgmad_lib::DecodeError::Visitor(err) => err,
         rpgmad_lib::DecodeError::Archive(err) => JsError::new(&err.to_string()),
@@ -321,25 +196,22 @@ pub fn decrypt_archive(archive: &Uint8Array) -> Result<Vec<ArchiveEntry>, JsErro
 /// Throws on invalid entry arrays, format limits or insufficient storage.
 #[wasm_bindgen(js_name = encryptArchive)]
 pub fn encrypt_archive(entries: Vec<ArchiveEntry>, engine: Engine) -> Result<Uint8Array, JsError> {
-    let arrays = TypedArrays::new()?;
     let engine = InnerEngine::from(engine);
     let too_large = || JsError::new("Archive is too large for wasm memory");
     let mut sources = Vec::new();
     sources.try_reserve_exact(entries.len())?;
     for entry in entries {
-        let (path, len) = arrays.view(&entry.path, too_large)?;
-        let (data, size) = arrays.view(&entry.data, too_large)?;
         sources.push(Source {
-            path: copy_array(&path, len, too_large)?,
-            data,
-            size,
+            path: copy_array(&entry.path)?,
+            size: entry.data.length(),
+            data: entry.data,
         });
     }
     let size = rpgmad_lib::archive_size(engine, sources.iter().map(|e| (e.path.len(), e.size as usize)))?;
     if size > i32::MAX as u32 {
         return Err(too_large());
     }
-    let archive = arrays.allocate(size)?;
+    let archive = Uint8Array::new_with_length(size);
     rpgmad_lib::encrypt(
         &sources,
         engine,

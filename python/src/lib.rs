@@ -5,10 +5,12 @@
 //! entries = rpgmard.decrypt_in_place(bytearray(data))
 //! output = rpgmard.encrypt_to_bytes(list(entries), rpgmard.Engine.Vxace)
 //! ```
+#![allow(clippy::needless_pass_by_value)]
 
 use pyo3::{
     exceptions::{PyException, PyValueError},
     prelude::*,
+    pybacked::PyBackedBytes,
     types::{PyByteArray, PyBytes, PyList},
 };
 use rpgmad_lib::{self as core, io};
@@ -159,19 +161,7 @@ impl Payload {
         let pointer = slot
             .as_mut()
             .ok_or_else(|| PyValueError::new_err("payload is closed"))?;
-        let count = count.min(65536);
-        if count <= 8192 {
-            let mut stack = [0u8; 8192];
-            // SAFETY: the synchronous visitor owns this reader until Invalidate drops; the unsendable class
-            // checks the creator thread and the RefCell excludes recursive access while Python I/O runs.
-            let count = unsafe { (&mut **pointer).read(&mut stack[..count]) }?;
-            return Ok(PyBytes::new(py, &stack[..count]));
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(count)
-            .map_err(|_| pyo3::exceptions::PyMemoryError::new_err("payload buffer allocation failed"))?;
-        bytes.resize(count, 0);
+        let mut bytes = vec![0; count.min(65536)];
         // SAFETY: the synchronous visitor owns this reader until Invalidate drops; the unsendable class
         // checks the creator thread and the RefCell excludes recursive access while Python I/O runs.
         let count = unsafe { (&mut **pointer).read(&mut bytes) }?;
@@ -209,12 +199,13 @@ impl Workspace {
     }
 }
 
-fn transport_error(_py: Python<'_>, failure: &Bound<'_, PyList>, err: io::Error) -> PyErr {
+fn transport_error(failure: &Bound<'_, PyList>, err: io::Error) -> PyErr {
     failure.get_item(0).map_or_else(|_| err.into(), PyErr::from_value)
 }
 
 #[pyfunction]
 #[pyo3(signature = (reader, visitor, seekable, workspace=None))]
+#[allow(clippy::transmute_ptr_to_ptr)]
 fn decrypt(
     py: Python<'_>,
     reader: Py<PyAny>,
@@ -253,7 +244,7 @@ fn decrypt(
     };
     result.map_err(|err| match err {
         core::DecodeError::Visitor(err) => err,
-        core::DecodeError::Io(err) => transport_error(py, &failure, err),
+        core::DecodeError::Io(err) => transport_error(&failure, err),
         core::DecodeError::Archive(err) => wrapped(py, extract_error(py, err), true),
         core::DecodeError::WorkspaceTooSmall => {
             let err = DecodeError::new_err("insufficient metadata workspace");
@@ -319,11 +310,12 @@ fn encrypt(py: Python<'_>, entries: Vec<(Vec<u8>, usize, Py<PyAny>)>, eng: u8, w
     };
     core::encrypt(&sources, eng, &mut writer).map_err(|err| match err {
         core::EncodeError::Archive(err) => wrapped(py, encrypt_error(py, err), false),
-        core::EncodeError::Io(err) => transport_error(py, &failure, err),
+        core::EncodeError::Io(err) => transport_error(&failure, err),
     })
 }
 
-type MemoryEntries = Vec<(Vec<u8>, Vec<u8>)>;
+/// Borrows `bytes` objects instead of copying them.
+type MemoryEntries = Vec<(PyBackedBytes, PyBackedBytes)>;
 fn borrowed(entries: &MemoryEntries) -> impl Iterator<Item = core::ArchiveEntry<'_>> + Clone {
     entries.iter().map(|(path, data)| core::ArchiveEntry { path, data })
 }
@@ -346,6 +338,20 @@ fn encrypt_into(
     )
     .map(|bytes| bytes.len());
     result.map_err(|err| encrypt_error(py, err))
+}
+
+#[pyfunction]
+fn encrypt_to_bytes(py: Python<'_>, entries: MemoryEntries, eng: u8, key: u32) -> PyResult<Bound<'_, PyBytes>> {
+    let eng = engine(eng)?;
+    let size = core::archive_size(eng, entries.iter().map(|(path, data)| (path.len(), data.len())))
+        .map_err(|err| encrypt_error(py, err))?;
+    PyBytes::new_with(py, size as usize, |buffer| {
+        // SAFETY: MaybeUninit<u8> has u8's layout and the encoder only writes initialized bytes.
+        let buffer = unsafe { &mut *(std::ptr::from_mut(buffer) as *mut [std::mem::MaybeUninit<u8>]) };
+        core::encrypt_with_key(borrowed(&entries), eng, buffer, key)
+            .map(drop)
+            .map_err(|err| encrypt_error(py, err))
+    })
 }
 
 #[pyfunction]
@@ -404,6 +410,7 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(decrypt, module)?)?;
     module.add_function(wrap_pyfunction!(encrypt, module)?)?;
     module.add_function(wrap_pyfunction!(encrypt_into, module)?)?;
+    module.add_function(wrap_pyfunction!(encrypt_to_bytes, module)?)?;
     module.add_function(wrap_pyfunction!(decrypt_in_place, module)?)?;
     module.add_function(wrap_pyfunction!(archive_size, module)?)?;
     module.add_function(wrap_pyfunction!(encrypted_buffer_size, module)?)?;

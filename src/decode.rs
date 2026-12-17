@@ -20,17 +20,30 @@
 //! .unwrap();
 //! ```
 
-use super::{Cipher, ExtractError, MAX_ENTRIES, io, parse_header, step_older};
+use super::{Cipher, ExtractError, MAX_ENTRIES, TableCheck, VXACE_RECORD_SIZE, io, parse_header, step_older};
 use core::fmt;
 
 /// One workspace slot per VX Ace entry. Initialize slots with `Record::default()`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Record {
-    path_len: u32,
-    offset: u32,
-    size: u32,
-    key: u32,
+    pub(super) path_len: u32,
+    pub(super) offset: u32,
+    pub(super) size: u32,
+    pub(super) key: u32,
+}
+
+impl Record {
+    /// Decrypts a VX Ace table record. The inverse of `Cipher::vxace_record`.
+    pub(super) fn parse(bytes: &[u8; VXACE_RECORD_SIZE], table_key: u32) -> Self {
+        let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) ^ table_key;
+        Self {
+            offset: word(0),
+            size: word(4),
+            key: word(8),
+            path_len: word(12),
+        }
+    }
 }
 
 /// The archive and its transport may fail independently of the entry visitor.
@@ -64,9 +77,10 @@ impl<E: fmt::Display> fmt::Display for DecodeError<E> {
 impl<E: core::error::Error + 'static> core::error::Error for DecodeError<E> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Archive(err) => Some(err),
-            Self::Io(err) => Some(err),
-            Self::Visitor(err) => Some(err),
+            // `Display` already shows the inner error, so the chain continues from its source.
+            Self::Archive(err) => err.source(),
+            Self::Io(err) => err.source(),
+            Self::Visitor(err) => err.source(),
             Self::WorkspaceTooSmall => None,
         }
     }
@@ -196,6 +210,31 @@ impl Buffer {
         }
         Ok(Some(self.word(reader)?))
     }
+    fn header<E>(&mut self, reader: &mut (impl io::Read + ?Sized)) -> Result<Cipher, DecodeError<E>> {
+        let mut header = [0; 8];
+        self.exact(reader, &mut header, 0)?;
+        Ok(Cipher::new(parse_header(header)?))
+    }
+    /// The next VX Ace table record, or [`None`] at the terminator, of which only the offset is read.
+    fn record<E>(
+        &mut self,
+        reader: &mut (impl io::Read + ?Sized),
+        table_key: u32,
+        count: usize,
+    ) -> Result<Option<Record>, DecodeError<E>> {
+        let pos = self.pos;
+        let mut bytes = [0; VXACE_RECORD_SIZE];
+        self.exact(reader, &mut bytes[..4], pos)?;
+        // A zero offset is stored as the key itself.
+        if bytes[..4] == table_key.to_le_bytes() {
+            return Ok(None);
+        }
+        if count == MAX_ENTRIES {
+            return Err(ExtractError::TooManyEntries.into());
+        }
+        self.exact(reader, &mut bytes[4..], pos + 4)?;
+        Ok(Some(Record::parse(&bytes, table_key)))
+    }
     fn skip<E>(
         &mut self,
         reader: &mut (impl io::Read + ?Sized),
@@ -234,6 +273,12 @@ impl Buffer {
         self.pos = pos;
         Ok(())
     }
+    /// [`Self::seek`] for a reader that another buffer has moved since this one last filled.
+    fn resume(&mut self, reader: &mut (impl io::Seek + ?Sized), pos: u64) -> io::Result<()> {
+        self.seek(reader, pos)?;
+        reader.seek(io::SeekFrom::Start(self.pos + self.available() as u64))?;
+        Ok(())
+    }
     fn path<E>(
         &mut self,
         reader: &mut (impl io::Read + ?Sized),
@@ -250,11 +295,7 @@ impl Buffer {
             let index = start.checked_add(done).ok_or(DecodeError::WorkspaceTooSmall)?;
             let chunk = paths.region(index, n)?;
             self.exact(reader, chunk, offset)?;
-            if cipher.engine.is_older() {
-                cipher.xor_path_older(chunk);
-            } else {
-                cipher.xor_path_vxace(chunk, done);
-            }
+            cipher.xor_path(chunk, done);
             done += n;
         }
         Ok(())
@@ -333,6 +374,8 @@ fn visit<R: io::Read + ?Sized, E>(
     seek: Option<(u64, SeekFn<R>)>,
     visitor: &mut impl FnMut(&[u8], u32, &mut Payload<'_, R>) -> Result<(), E>,
 ) -> Result<u32, DecodeError<E>> {
+    // A cut-off payload is reported where it starts, whether the visitor read it or skipped it.
+    let start = seek.map_or(buf.pos, |(pos, _)| pos);
     let mut payload = Payload {
         reader,
         buf,
@@ -344,7 +387,7 @@ fn visit<R: io::Read + ?Sized, E>(
     };
     let result = visitor(path, size, &mut payload);
     if let Some(err) = payload.failure {
-        return Err(err.at(buf.pos));
+        return Err(err.at(start));
     }
     result.map_err(DecodeError::Visitor)?;
     Ok(payload.remaining)
@@ -391,11 +434,8 @@ fn decode<R: io::Read + ?Sized, E>(
     mut visitor: impl FnMut(&[u8], u32, &mut Payload<'_, R>) -> Result<(), E>,
 ) -> Result<(), DecodeError<E>> {
     let mut buf = Buffer::new();
-    let mut header = [0; 8];
-    buf.exact(reader, &mut header, 0)?;
-    let engine = parse_header(header)?;
-    let mut cipher = Cipher::new(engine);
-    if engine.is_older() {
+    let mut cipher = buf.header(reader)?;
+    if cipher.engine.is_older() {
         return decode_older(
             reader,
             &mut buf,
@@ -409,27 +449,19 @@ fn decode<R: io::Read + ?Sized, E>(
     cipher.key = buf.word(reader)?;
     cipher.update_key_vxace();
     let mut used = 0;
-    let mut min_offset = 0;
-    // First overlapping record. It is reported in table order, after a truncated table has been ruled out.
-    let mut overlap = None;
+    let mut check = TableCheck::default();
     loop {
         let pos = buf.pos;
-        let offset = buf.word(reader)? ^ cipher.key;
-        if offset == 0 {
+        let Some(Record {
+            path_len,
+            offset,
+            size,
+            key,
+        }) = buf.record(reader, cipher.key, count)?
+        else {
             break;
-        }
-        if count == MAX_ENTRIES {
-            return Err(ExtractError::TooManyEntries.into());
-        }
-        let mut rest = [0; 12];
-        buf.exact(reader, &mut rest, pos + 4)?;
-        let size = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) ^ cipher.key;
-        let key = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]) ^ cipher.key;
-        let path_len = u32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]) ^ cipher.key;
-        if overlap.is_none() && u64::from(offset) < min_offset {
-            overlap = Some((count, pos));
-        }
-        min_offset = u64::from(offset) + u64::from(size);
+        };
+        check.record(pos, u64::from(offset), u64::from(size))?;
         records.region(count, 1)?[0] = Record {
             path_len,
             offset,
@@ -443,12 +475,7 @@ fn decode<R: io::Read + ?Sized, E>(
         count += 1;
     }
     let mut names = &paths.slice()[..used];
-    for (index, record) in records.slice()[..count].iter().enumerate() {
-        if let Some((bad, pos)) = overlap {
-            if index == bad {
-                return Err(ExtractError::Corrupt { offset: pos }.into());
-            }
-        }
+    for record in &records.slice()[..count] {
         let offset = u64::from(record.offset);
         if offset < buf.pos {
             return Err(ExtractError::Corrupt {
@@ -526,11 +553,8 @@ fn decode_seek<R: io::Read + io::Seek + ?Sized, E>(
     mut visitor: impl FnMut(&[u8], u32, &mut Payload<'_, R>) -> Result<(), E>,
 ) -> Result<(), DecodeError<E>> {
     let mut buf = Buffer::new();
-    let mut header = [0; 8];
-    buf.exact(reader, &mut header, 0)?;
-    let engine = parse_header(header)?;
-    let mut cipher = Cipher::new(engine);
-    if engine.is_older() {
+    let mut cipher = buf.header(reader)?;
+    if cipher.engine.is_older() {
         let end = stream_end(&buf, reader)?;
         return decode_older(
             reader,
@@ -553,38 +577,24 @@ fn decode_seek<R: io::Read + io::Seek + ?Sized, E>(
     cipher.update_key_vxace();
     let end = stream_end(&buf, reader)?;
     let mut count = 0usize;
-    let mut min_offset = 0u64;
-    let mut first_offset: Option<u64> = None;
+    let mut check = TableCheck::default();
+    // Payloads get a buffer of their own, so reading one doesn't throw away the buffered table.
+    let mut content = Buffer::new();
     loop {
         let pos = buf.pos;
-        let offset = buf.word(reader)? ^ cipher.key;
-        if offset == 0 {
+        let Some(Record {
+            path_len,
+            offset,
+            size,
+            key,
+        }) = buf.record(reader, cipher.key, count)?
+        else {
             break;
-        }
-        if count == MAX_ENTRIES {
-            return Err(ExtractError::TooManyEntries.into());
-        }
-        let mut rest = [0; 12];
-        buf.exact(reader, &mut rest, pos + 4)?;
-        let size = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) ^ cipher.key;
-        let key = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]) ^ cipher.key;
-        let path_len = u32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]) ^ cipher.key;
-        if u64::from(offset) < min_offset {
-            return Err(ExtractError::Corrupt { offset: pos }.into());
-        }
-        min_offset = u64::from(offset) + u64::from(size);
-        if first_offset.is_none() {
-            first_offset = Some(u64::from(offset));
-        }
+        };
+        check.record(pos, u64::from(offset), u64::from(size))?;
         buf.path(reader, &mut paths, 0, path_len as usize, &mut cipher)?;
         let next_table_pos = buf.pos;
-        let min_content = next_table_pos + size_of::<u32>() as u64;
-        if first_offset.is_some_and(|first| first < min_content) {
-            return Err(ExtractError::Corrupt {
-                offset: super::VXACE_TABLE_START,
-            }
-            .into());
-        }
+        check.contents_start(next_table_pos)?;
         if u64::from(offset) + u64::from(size) > end {
             return Err(ExtractError::Truncated {
                 offset: u64::from(offset),
@@ -593,16 +603,15 @@ fn decode_seek<R: io::Read + io::Seek + ?Sized, E>(
         }
         visit(
             reader,
-            &mut buf,
+            &mut content,
             &paths.slice()[..path_len as usize],
             size,
             key,
-            Some((u64::from(offset), Buffer::seek)),
+            Some((u64::from(offset), Buffer::resume)),
             &mut visitor,
         )?;
-        if buf.pos != next_table_pos {
-            buf.seek(reader, next_table_pos)?;
-        }
+        // Back to where the table buffer's bytes end.
+        reader.seek(io::SeekFrom::Start(next_table_pos + buf.available() as u64))?;
         count += 1;
     }
     Ok(())

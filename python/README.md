@@ -23,7 +23,7 @@ See the [examples](examples/README.md) and [tests](tests/README.md) for commands
 
 ### Read and extract entries
 
-`decrypt_in_place` mutates a `bytearray` and yields entries backed by it. Check `entry.path_components()` before extracting. `encrypt` writes to a binary stream and `encrypt_to_bytes` returns bytes. Handle `ExtractError` or `EncryptError` for archive failures.
+`decrypt_in_place` mutates a `bytearray` and returns a list of entries backed by it. Check `entry.path_components()` before extracting. `encrypt` writes to a binary stream and `encrypt_to_bytes` returns bytes. Handle `ExtractError` or `EncryptError` for archive failures.
 
 ### Pack files
 

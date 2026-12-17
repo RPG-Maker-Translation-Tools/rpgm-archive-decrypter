@@ -1,3 +1,4 @@
+import array
 import importlib.metadata
 import io
 import shutil
@@ -38,7 +39,15 @@ class Bindings(unittest.TestCase):
             decoded = lib.decrypt_in_place(buffer)
             self.assertEqual(len(decoded), 2)
             self.assertEqual([(bytes(e.path), bytes(e.data)) for e in decoded], [(e.path, e.data) for e in entries])
-            self.assertEqual(len(decoded), 0)
+    def test_wide_memoryview(self):
+        entries = [lib.ArchiveEntry(b"test", memoryview(array.array("I", [1, 2, 3])))]
+        for engine in lib.Engine:
+            expected = lib.encrypt_to_bytes(entries, engine)
+            self.assertEqual(lib.encrypted_buffer_size(entries, engine), len(expected))
+            output = io.BytesIO()
+            lib.encrypt(entries, engine, output)
+            self.assertEqual(output.getvalue(), expected)
+
     def test_memory_and_empty(self):
         for engine in lib.Engine:
             entries = [lib.ArchiveEntry(b"test", b"payload")]
@@ -48,8 +57,8 @@ class Bindings(unittest.TestCase):
             self.assertEqual(prefix, archive)
             with self.assertRaises(BufferError):
                 buffer.extend(b"x")
-            self.assertEqual(next(lib.decrypt_in_place(bytearray(archive))).data, b"payload")
-            self.assertEqual(list(lib.decrypt_in_place(bytearray(lib.encrypt_to_bytes([], engine)))), [])
+            self.assertEqual(lib.decrypt_in_place(bytearray(archive))[0].data, b"payload")
+            self.assertEqual(lib.decrypt_in_place(bytearray(lib.encrypt_to_bytes([], engine))), [])
             with self.assertRaises(lib.EncryptError):
                 lib.encrypt_into(entries, engine, bytearray(1))
         self.assertIs(lib.Engine.from_extension("RGSS3A"), lib.Engine.Vxace)

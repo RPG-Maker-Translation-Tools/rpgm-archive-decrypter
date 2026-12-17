@@ -1,7 +1,7 @@
 """Binary, synchronous RPG Maker archive operations. Paths are raw bytes."""
 
 from enum import IntEnum
-from typing import BinaryIO, Callable, Iterable, Iterator, Protocol
+from typing import BinaryIO, Callable, Iterable, Protocol
 
 XP_RGSSAD_EXT: str
 VX_RGSS2A_EXT: str
@@ -46,13 +46,6 @@ class ArchiveEntry:
     def path_components(self) -> list[bytes] | None:
         """Path split into components, or `None` if it is unsafe to create on disk."""
 
-class Entries(Iterator[ArchiveEntry]):
-    """Decrypted entries in archive order. `len()` gives how many remain."""
-
-    def __iter__(self) -> Entries: ...
-    def __next__(self) -> ArchiveEntry: ...
-    def __len__(self) -> int: ...
-
 class Payload:
     """Read-only stream of one entry. Valid only inside the visitor, on its thread; closed when it returns."""
 
@@ -96,7 +89,7 @@ def decrypt(reader: BinaryIO, visitor: Callable[[bytes, int, Payload], object], 
     """Call `visitor(path, size, payload)` for each entry of a binary stream. `seekable=True` needs less workspace. Earlier visits stand if a later entry fails."""
 def encrypt(entries: Iterable[EntrySource], engine: Engine, writer: BinaryIO) -> None:
     """Write an archive of `EntrySource` objects to a binary stream. A failure can leave partial output."""
-def decrypt_in_place(buffer: bytearray) -> Entries:
+def decrypt_in_place(buffer: bytearray) -> list[ArchiveEntry]:
     """Decrypt `buffer` itself and return entries borrowing from it."""
 def encrypt_into(entries: Iterable[ArchiveEntry], engine: Engine, buffer: bytearray, *, key: int = 0) -> memoryview:
     """Encrypt into caller storage and return a view of the archive. `key` seeds the VX Ace table."""

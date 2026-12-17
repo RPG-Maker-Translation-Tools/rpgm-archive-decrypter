@@ -1,13 +1,10 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(feature = "std", doc = include_str!("../README.md"))]
-#![allow(clippy::cast_possible_truncation)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
 use core::{borrow::Borrow, fmt, iter::FusedIterator};
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
 
 mod decode;
 mod encode;
@@ -15,7 +12,6 @@ pub mod io;
 pub use decode::{DecodeError, Payload, Record, decrypt, decrypt_seek};
 #[cfg(feature = "alloc")]
 pub use decode::{decrypt_alloc, decrypt_seek_alloc};
-pub use encode::encrypt_seek;
 #[cfg(feature = "alloc")]
 pub use encode::encrypt_to_vec;
 pub use encode::{EncodeError, EntrySource, encrypt, encrypt_to_slice, encrypt_uninit, encrypt_with_key};
@@ -42,7 +38,6 @@ pub const VXACE_RGSS3A_EXT: &str = "rgss3a";
 
 /// Archive format errors encountered during decryption.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[non_exhaustive]
 pub enum ExtractError {
     InvalidHeader([u8; 7]),
@@ -85,7 +80,6 @@ impl core::error::Error for ExtractError {}
 
 /// Archive format and buffer errors encountered during encryption.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[non_exhaustive]
 pub enum EncryptError {
     TooLarge,
@@ -246,7 +240,7 @@ fn parse_header(header: [u8; 8]) -> Result<Engine, ExtractError> {
 }
 
 /// Splits the first `count` bytes off `buf`, or returns [`None`] (leaving `buf` untouched) if it's shorter.
-
+#[allow(clippy::mut_mut)]
 fn take<'a>(buf: &mut &'a mut [u8], count: usize) -> Option<&'a mut [u8]> {
     if count > buf.len() {
         return None;
@@ -257,6 +251,7 @@ fn take<'a>(buf: &mut &'a mut [u8], count: usize) -> Option<&'a mut [u8]> {
     Some(head)
 }
 
+#[allow(clippy::mut_mut)]
 fn take_u32(buf: &mut &mut [u8]) -> Option<u32> {
     let bytes = take(buf, size_of::<u32>())?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -332,18 +327,50 @@ fn walk_older(data: &[u8]) -> Result<usize, ExtractError> {
     Ok(count)
 }
 
+/// The placement rules for VX Ace table records, which every decoder applies as it reads them: contents follow the
+/// table in entry order, without overlap.
+#[derive(Default)]
+struct TableCheck {
+    min_offset: u64,
+    first_offset: Option<u64>,
+}
+
+impl TableCheck {
+    /// Checks that a record, at `pos` in the table, doesn't start inside the previous one's content.
+    fn record(&mut self, pos: u64, offset: u64, size: u64) -> Result<(), ExtractError> {
+        self.first_offset.get_or_insert(offset);
+        if offset < self.min_offset {
+            return Err(ExtractError::Corrupt { offset: pos });
+        }
+
+        self.min_offset = offset + size;
+        Ok(())
+    }
+
+    /// Checks that contents start after the 4-byte terminator, if the table ended at `table_end`. A table that
+    /// is still being read can only grow, so this also holds for a shorter prefix of it.
+    fn contents_start(&self, table_end: u64) -> Result<(), ExtractError> {
+        if self
+            .first_offset
+            .is_some_and(|offset| offset < table_end + size_of::<u32>() as u64)
+        {
+            return Err(ExtractError::Corrupt {
+                offset: VXACE_TABLE_START,
+            });
+        }
+
+        Ok(())
+    }
+}
+
 /// Walks the VX Ace entry table and checks the contents it points to, without decrypting them, so [`Entries`] can't
 /// run out of bounds. Contents must follow the table in entry order, without overlap, as RPG Maker and [`encrypt`] lay
 /// them out. That lets [`Entries`] hand out each region as its own `&mut` borrow.
 /// Returns the table's end offset and the entry count.
-// shortcut: an archive that shares or reorders entry contents is rejected as `Corrupt`; supporting one needs a
-// copying or index-based iterator, add it if such archives turn up in the wild.
 fn walk_vxace(data: &[u8], key: u32) -> Result<(u64, usize), ExtractError> {
     let mut pos = VXACE_TABLE_START;
     let mut count = 0;
-    let mut first_offset = None;
-    let mut min_offset = 0;
-    let mut payload_result = Ok(());
+    let mut check_table = TableCheck::default();
     loop {
         let offset = u64::from(u32_at(data, pos)? ^ key);
         if offset == 0 {
@@ -357,27 +384,14 @@ fn walk_vxace(data: &[u8], key: u32) -> Result<(u64, usize), ExtractError> {
         let path_pos = pos + VXACE_RECORD_SIZE as u64;
         check(data, path_pos, path_size)?;
 
-        first_offset.get_or_insert(offset);
-        // Finish checking the table before returning a payload error.
-        payload_result = payload_result.and_then(|()| {
-            if offset < min_offset {
-                return Err(ExtractError::Corrupt { offset: pos });
-            }
-            let data_size = u64::from(u32_at(data, pos + 4)? ^ key);
-            check(data, offset, data_size)?;
-            min_offset = offset + data_size;
-            Ok(())
-        });
+        let data_size = u64::from(u32_at(data, pos + 4)? ^ key);
+        check_table.record(pos, offset, data_size)?;
+        check(data, offset, data_size)?;
         pos = path_pos + path_size;
         count += 1;
     }
 
-    if first_offset.is_some_and(|offset| offset < pos + size_of::<u32>() as u64) {
-        return Err(ExtractError::Corrupt {
-            offset: VXACE_TABLE_START,
-        });
-    }
-    payload_result?;
+    check_table.contents_start(pos)?;
     Ok((pos, count))
 }
 
@@ -434,6 +448,16 @@ impl Cipher {
         for byte in path_data {
             *byte ^= self.key as u8;
             self.update_key_older();
+        }
+    }
+
+    #[inline]
+    /// [`Self::xor_path_older`] or [`Self::xor_path_vxace`], by engine. `offset` is where `path_data` starts in the path.
+    fn xor_path(&mut self, path_data: &mut [u8], offset: usize) {
+        if self.engine.is_older() {
+            self.xor_path_older(path_data);
+        } else {
+            self.xor_path_vxace(path_data, offset);
         }
     }
 
@@ -538,12 +562,10 @@ impl<'a> Entries<'a> {
 
             // The table's terminating zero offset sits between the table and the contents.
             let (head, payload) = data.split_at_mut(table_end + size_of::<u32>());
-            let (_, table_and_terminator) = head.split_at_mut(12);
-            let (table, _) = table_and_terminator.split_at_mut(table_end - 12);
 
             Ok(Self {
                 cipher,
-                table,
+                table: &mut head[VXACE_TABLE_START as usize..table_end],
                 payload,
                 payload_offset: table_end + size_of::<u32>(),
                 remaining,
@@ -563,21 +585,18 @@ impl<'a> Entries<'a> {
 
     fn next_entry(&mut self) -> Option<ArchiveEntry<'a>> {
         if self.cipher.engine.is_vx_ace() {
-            let mut fields = [0u32; 4];
-            for field in &mut fields {
-                let raw = take_u32(&mut self.table)?;
-                *field = self.cipher.xor_u32_vxace(raw);
-            }
-            let [offset, data_size, entry_key, path_size] = fields;
-            let (offset, data_size, path_size) = (offset as usize, data_size as usize, path_size as usize);
+            let raw = take(&mut self.table, VXACE_RECORD_SIZE)?;
+            let record = Record::parse(raw.first_chunk()?, self.cipher.key);
+            let (offset, data_size, path_size) =
+                (record.offset as usize, record.size as usize, record.path_len as usize);
 
             let path = take(&mut self.table, path_size)?;
-            self.cipher.xor_path_vxace(path, 0);
+            self.cipher.xor_path(path, 0);
 
             take(&mut self.payload, offset.checked_sub(self.payload_offset)?)?;
             let data = take(&mut self.payload, data_size)?;
             self.payload_offset = offset + data_size;
-            Cipher::xor_data(entry_key, data);
+            Cipher::xor_data(record.key, data);
 
             Some(ArchiveEntry { path, data })
         } else {
@@ -585,7 +604,7 @@ impl<'a> Entries<'a> {
             let path_size = self.cipher.xor_u32_older(raw) as usize;
 
             let path = take(&mut self.table, path_size)?;
-            self.cipher.xor_path_older(path);
+            self.cipher.xor_path(path, 0);
 
             let raw = take_u32(&mut self.table)?;
             let data_size = self.cipher.xor_u32_older(raw) as usize;

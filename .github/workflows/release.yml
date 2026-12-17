@@ -17,6 +17,7 @@ jobs:
       github.event.workflow_run.head_branch == github.event.repository.default_branch &&
       startsWith(github.event.workflow_run.head_commit.message, 'Release v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
       actions: read
@@ -69,7 +70,7 @@ jobs:
           # The `dist-*` archives are built by the CI run that passed.
           gh run download "$RUN_ID" --pattern 'dist-*' --dir dist
           mkdir -p assets && find dist -type f \( -name '*.tar.gz' -o -name '*.tar.xz' -o -name '*.7z' -o -name '*.whl' \) -exec mv {} assets/ \;
-          (cd assets && sha256sum *.tar.gz *.tar.xz *.7z *.whl > SHA256SUMS.txt)
+          (cd assets && sha256sum -- * > SHA256SUMS.txt)
           archives=(assets/*.tar.gz)
           wheels=(assets/*.whl)
           clis=(assets/rpgmad-cli-*)

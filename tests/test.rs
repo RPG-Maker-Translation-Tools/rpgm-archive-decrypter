@@ -35,7 +35,7 @@ fn is_decrypted_valid(decrypted_entries: &[ArchiveEntry]) -> Result<(), String> 
                 "Decrypting RPG Maker image {} failed.",
                 PathBuf::from(String::from_utf8_lossy(entry.path).into_owned()).display()
             ));
-        };
+        }
     }
 
     Ok(())
@@ -94,7 +94,7 @@ const TINY_ENTRIES: [ArchiveEntry; 3] = [
 
 #[cfg(feature = "alloc")]
 fn tiny_archive(engine: Engine) -> Vec<u8> {
-    encrypt_to_vec(&TINY_ENTRIES, engine).unwrap()
+    encrypt_to_vec(TINY_ENTRIES, engine).unwrap()
 }
 
 // Produced by an independent encoder (an implementation of the format description, not of this crate), so that an
@@ -148,8 +148,8 @@ fn archives_without_entries() {
 #[test]
 fn encrypt_overwrites_whole_buffer() {
     for engine in ENGINES {
-        let mut dirty = vec![0xAA; encrypted_buffer_size(&TINY_ENTRIES, engine)];
-        encrypt_to_slice(&TINY_ENTRIES, engine, &mut dirty).unwrap();
+        let mut dirty = vec![0xAA; encrypted_buffer_size(TINY_ENTRIES, engine)];
+        encrypt_to_slice(TINY_ENTRIES, engine, &mut dirty).unwrap();
 
         assert_eq!(dirty, tiny_archive(engine));
     }
@@ -171,7 +171,7 @@ fn encrypt_accepts_owned_entries_and_mapped_iterators() {
                 data: b"22",
             },
         ];
-        let from_slice = encrypt_to_vec(&borrowed, engine).unwrap();
+        let from_slice = encrypt_to_vec(borrowed, engine).unwrap();
         // Bytes from the independent encoder, so a bug that the encoder has with every input form can't hide.
         let literal = if engine.is_older() {
             "5247535341440001ffcaadde94b7da439fccfffada5a8ce6a44966bbbf31"
@@ -297,44 +297,13 @@ fn truncated_archives_report_where_they_end() {
 #[test]
 fn encrypt_rejects_small_buffer() {
     for engine in ENGINES {
-        let mut encrypted = vec![0; encrypted_buffer_size(&TINY_ENTRIES, engine) - 1];
+        let mut encrypted = vec![0; encrypted_buffer_size(TINY_ENTRIES, engine) - 1];
 
         assert_eq!(
-            encrypt_to_slice(&TINY_ENTRIES, engine, &mut encrypted),
+            encrypt_to_slice(TINY_ENTRIES, engine, &mut encrypted),
             Err(EncryptError::BufferTooSmall)
         );
     }
-}
-
-// The serialized form is pinned too, since callers may store it.
-#[cfg(feature = "serde")]
-#[test]
-fn errors_round_trip_through_serde() {
-    fn check<T>(error: T, json: &str)
-    where
-        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
-    {
-        assert_eq!(serde_json::to_string(&error).unwrap(), json);
-        assert_eq!(serde_json::from_str::<T>(json).unwrap(), error);
-    }
-
-    check(
-        ExtractError::InvalidHeader(*b"RGSSAD!"),
-        r#"{"InvalidHeader":[82,71,83,83,65,68,33]}"#,
-    );
-    check(ExtractError::InvalidEngine(2), r#"{"InvalidEngine":2}"#);
-    // Offsets are 64-bit on every target.
-    check(
-        ExtractError::Truncated { offset: 1 << 32 },
-        r#"{"Truncated":{"offset":4294967296}}"#,
-    );
-    check(ExtractError::Corrupt { offset: 12 }, r#"{"Corrupt":{"offset":12}}"#);
-    check(ExtractError::TooManyEntries, r#""TooManyEntries""#);
-
-    check(EncryptError::TooLarge, r#""TooLarge""#);
-    check(EncryptError::BufferTooSmall, r#""BufferTooSmall""#);
-    check(EncryptError::TooManyEntries, r#""TooManyEntries""#);
-    check(EncryptError::ChangedEntries, r#""ChangedEntries""#);
 }
 
 // Zeroed memory is only committed when touched, so a few of these cost nothing and never get read.
@@ -346,8 +315,8 @@ fn archives_over_4_gib_are_too_large() {
     let entries = [ArchiveEntry { path: b"a", data: &big }; 5];
 
     for engine in ENGINES {
-        assert!(encrypted_buffer_size(&entries, engine) > u32::MAX as usize);
-        assert_eq!(encrypt_to_slice(&entries, engine, &mut []), Err(EncryptError::TooLarge));
-        assert_eq!(encrypt_to_vec(&entries, engine), Err(EncryptError::TooLarge));
+        assert!(encrypted_buffer_size(entries, engine) > u32::MAX as usize);
+        assert_eq!(encrypt_to_slice(entries, engine, &mut []), Err(EncryptError::TooLarge));
+        assert_eq!(encrypt_to_vec(entries, engine), Err(EncryptError::TooLarge));
     }
 }

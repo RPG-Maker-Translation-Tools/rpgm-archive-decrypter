@@ -105,7 +105,6 @@ static int stream_round_trip(uint32_t engine) {
 }
 
 int main(void) {
-    CHECK(!rpgmard_set_allocator(NULL, NULL));
     CHECK(round_trip(RPGMARD_ENGINE_OLDER) == 0);
     CHECK(round_trip(RPGMARD_ENGINE_VXACE) == 0);
 

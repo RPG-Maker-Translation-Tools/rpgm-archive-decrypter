@@ -15,4 +15,3 @@ license-files = ["LICENSE.txt"]
 python-source = "bindings"
 module-name = "rpgmard._native"
 profile = "python-dist"
-locked = true

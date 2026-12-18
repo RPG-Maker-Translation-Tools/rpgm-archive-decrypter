@@ -17,8 +17,6 @@ exclude = [
     "/.github",
     "/.gitignore",
     "/.gitattributes",
-    "/examples",
-    "/tests",
     "/docs",
     "/CHANGELOG.md",
     "/rustfmt.toml",

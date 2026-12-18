@@ -292,6 +292,7 @@ jobs:
           for name in extract pack stream; do
             clang -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -Itarget/capi -Icapi/examples "capi/examples/$name.c" target/debug/librpgmard.a -lpthread -ldl -lm -o "target/$name"
           done
+          rm -rf target/extracted-c
           target/extract tests/Game.rgss3a target/extracted-c
           target/pack tests/Game.rgss2a target/packed-c.rgss3a
           target/stream target/stream-c.rgss3a
@@ -349,6 +350,7 @@ jobs:
       - name: Run Node.js example
         run: |
           node wasm/examples/basic.mjs fuzz/seeds/vxace.rgss3a target/selection.rgss3a
+          rm -rf target/extracted-node
           node wasm/examples/extract.mjs tests/Game.rgss3a target/extracted-node
           node wasm/examples/pack.mjs tests/Game.rgss2a target/packed-node.rgss3a
           node wasm/examples/stream.mjs target/stream-node.rgss3a

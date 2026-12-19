@@ -38,6 +38,7 @@ homepage = "https://crates.io/crates/rpgmad-lib"
 
 [workspace.lints.clippy]
 assert_is_empty = "allow"
+wildcard_imports = "allow"
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_sign_loss = "allow"

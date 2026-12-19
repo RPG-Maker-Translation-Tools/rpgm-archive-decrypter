@@ -392,11 +392,11 @@ jobs:
         run: |
           cp LICENSE.md wasm/pkg/
           rm -f wasm/pkg/.gitignore
-          tar -czf rpgmard-wasm.tar.gz -C wasm/pkg .
+          tar -czf rpgmard-web-wasm32-unknown-unknown.tar.gz -C wasm/pkg .
       - uses: actions/upload-artifact@v7
         with:
-          name: dist-wasm
-          path: rpgmard-wasm.tar.gz
+          name: dist-web-wasm32-unknown-unknown
+          path: rpgmard-web-wasm32-unknown-unknown.tar.gz
           if-no-files-found: error
 
   dist:
@@ -452,11 +452,11 @@ jobs:
           cbindgen --config capi/cbindgen.toml --crate rpgmard-capi --output stage/include/rpgmard/rpgmard.h
           for lib in ${{ matrix.libs }}; do cp "target/dist/$lib" stage/lib/; done
           cp LICENSE.md stage/
-          tar -czf "rpgmard-${{ matrix.target }}-${{ matrix.variant }}.tar.gz" -C stage .
+          tar -czf "rpgmard-${{ matrix.variant }}-${{ matrix.target }}.tar.gz" -C stage .
       - uses: actions/upload-artifact@v7
         with:
-          name: dist-${{ matrix.target }}-${{ matrix.variant }}
-          path: rpgmard-${{ matrix.target }}-${{ matrix.variant }}.tar.gz
+          name: dist-${{ matrix.variant }}-${{ matrix.target }}
+          path: rpgmard-${{ matrix.variant }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
   miri:

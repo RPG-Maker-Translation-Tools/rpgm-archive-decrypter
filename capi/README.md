@@ -4,7 +4,7 @@ C bindings for [`rpgmad-lib`](..).
 
 ## Installation
 
-Download the `std` or `nostd` archive for your platform (`rpgmard-<target>-<std|nostd>.tar.gz`) from [Releases](https://github.com/RPG-Maker-Translation-Tools/rpgm-archive-decrypter/releases/latest), or install from the repository root with [cargo-c](https://github.com/lu-zero/cargo-c).
+Download the `std` or `nostd` archive for your platform (`rpgmard-<std|nostd>-<target>.tar.gz`) from [Releases](https://github.com/RPG-Maker-Translation-Tools/rpgm-archive-decrypter/releases/latest), or install from the repository root with [cargo-c](https://github.com/lu-zero/cargo-c).
 
 ```sh
 cargo cinstall --release -p rpgmard-capi --prefix=/usr/local
@@ -25,11 +25,11 @@ See the [examples](examples/README.md) and [tests](tests/README.md) for commands
 
 ### Read and extract entries
 
-`rpgmard_decrypter_start` validates the mutable archive and returns a status. Check for `RPGMARD_STATUS_OK` before iterating. Entries from `rpgmard_decrypter_next_entry` borrow the buffer. Check `rpgmard_entry_path_is_safe` before extracting.
+Initialize the reader with `rpgmard_decrypter_init`. `rpgmard_decrypter_start` validates the mutable archive and returns a status. Check for `RPGMARD_STATUS_OK` before iterating. Entries from `rpgmard_decrypter_next_entry` borrow the buffer. Check `rpgmard_entry_path_is_safe` before extracting.
 
 ### Pack files
 
-Choose the destination engine and size the output with `rpgmard_encrypted_buffer_size` before calling `rpgmard_encrypt`. A streaming writer can send the archive directly to disk. See [packing a file](examples/pack.c). Validate names before [extracting to disk](examples/extract.c).
+Choose the destination engine and size the output with `rpgmard_encrypted_buffer_size` before calling `rpgmard_encrypt`. Reject sizes of zero or `SIZE_MAX` before allocating. A streaming writer can send the archive directly to disk. See [packing a file](examples/pack.c). Validate names before [extracting to disk](examples/extract.c).
 
 ### Stream an archive
 

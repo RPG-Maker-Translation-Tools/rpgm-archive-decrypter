@@ -4,7 +4,7 @@ WebAssembly bindings for [`rpgmad-lib`](..).
 
 ## Installation
 
-For browsers, extract `rpgmard-wasm.tar.gz` from [Releases](https://github.com/RPG-Maker-Translation-Tools/rpgm-archive-decrypter/releases/latest) into `wasm/pkg/`. To build either target from the repository root, use [wasm-pack](https://github.com/wasm-bindgen/wasm-pack).
+For browsers, extract `rpgmard-web-wasm32-unknown-unknown.tar.gz` from [Releases](https://github.com/RPG-Maker-Translation-Tools/rpgm-archive-decrypter/releases/latest) into `wasm/pkg/`. To build either target from the repository root, use [wasm-pack](https://github.com/wasm-bindgen/wasm-pack).
 
 ```sh
 wasm-pack build wasm --release --target web
@@ -28,7 +28,7 @@ See the [examples](examples/README.md) and [tests](tests/README.md) for commands
 
 ### Pack files
 
-Choose the destination engine before passing entries to `encryptArchive`. See [packing a file](examples/pack.mjs). Validate names before [extracting to disk](examples/extract.mjs).
+Choose the destination `Engine` (for example, `Engine.Vxace`) before passing entries to `encryptArchive`. See [packing a file](examples/pack.mjs). Validate names before [extracting to disk](examples/extract.mjs).
 
 ### Stream an archive
 

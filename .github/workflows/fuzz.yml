@@ -57,7 +57,7 @@ jobs:
           path: |
             ~/.cargo/bin/cargo-afl
             ~/.local/share/afl.rs
-          key: afl-build-${{ env.NIGHTLY }}-${{ hashFiles('Cargo.lock', 'fuzz/fuzz.sh') }}
+          key: afl-build-${{ env.NIGHTLY }}-${{ hashFiles('fuzz/fuzz.sh') }}
       # The corpus is not committed; each run continues from the previous run's corpus, and fails again on the findings
       # that still fail.
       - uses: actions/cache/restore@v6
@@ -75,7 +75,7 @@ jobs:
           path: |
             ~/.cargo/bin/cargo-afl
             ~/.local/share/afl.rs
-          key: afl-build-${{ env.NIGHTLY }}-${{ hashFiles('Cargo.lock', 'fuzz/fuzz.sh') }}
+          key: afl-build-${{ env.NIGHTLY }}-${{ hashFiles('fuzz/fuzz.sh') }}
       # Pushes and pull requests get a 60-second smoke run; the weekly schedule fuzzes for 60 minutes per target.
       - name: Fuzz
         run: bash fuzz/fuzz.sh ${{ matrix.target }} ${{ inputs.seconds || 3600 }}

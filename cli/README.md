@@ -4,7 +4,7 @@
 
 ## Installation
 
-Binaries are in **Releases**. They require **[x86-64-v2](https://en.wikipedia.org/wiki/X86-64#Microarchitecture_levels)** support.
+Download the CLI from **Releases**. Extract `rpgmad-cli-x86_64-unknown-linux-gnu.tar.xz` on Linux or `rpgmad-cli-x86_64-pc-windows-msvc.7z` on Windows. Both builds require **[x86-64-v2](https://en.wikipedia.org/wiki/X86-64#Microarchitecture_levels)** support.
 
 ## Usage
 

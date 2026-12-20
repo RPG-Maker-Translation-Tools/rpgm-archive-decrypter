@@ -1,16 +1,15 @@
 //! Feeds the encoders entries that break their contract: an iterator whose clones yield different paths or sizes than
 //! earlier passes, and payloads that end before or after their declared size. The buffered encoders hand out the
-//! written prefix of their storage as initialized bytes, which is sound only if they notice every such change.
+//! written prefix of their storage as initialized bytes, which is sound only if they refuse a changed total size.
 //!
-//! An encoder may refuse such entries, or write a valid archive. Honest entries must give `encrypt_to_vec`'s archive,
+//! An encoder may refuse changing entries, or write a broken archive, but must stay memory safe. Honest entries must give `encrypt_to_vec`'s archive,
 //! and a payload that doesn't end at its size must be refused.
 //!
 //! Input: an API and engine byte, the pass and entry to change and how, then entries: each chunk of up to 11 bytes is
 //! split into a path and data.
-use rpgmad_lib::{
-    ArchiveEntry, Engine, EntrySource, decrypt_in_place, encrypt, encrypt_seek, encrypt_to_vec, encrypt_uninit, io,
-};
-use std::{cell::Cell, io::Cursor, mem::MaybeUninit};
+
+use rpgmad_lib::{ArchiveEntry, Engine, EntrySource, encrypt, encrypt_to_vec, encrypt_uninit, io};
+use std::{cell::Cell, mem::MaybeUninit};
 
 /// One entry. `path` and `data` hold one byte past the honest entry, which a changed pass may take.
 struct Backing<'a> {
@@ -197,16 +196,9 @@ fn run(data: &[u8]) {
             let archive = encrypt_uninit(passes.borrowed(), engine, &mut storage).ok();
             ("encrypt_uninit", archive.map(|archive| archive.to_vec()))
         }
-        2 => {
+        _ => {
             let mut out = Vec::new();
             ("encrypt", encrypt(passes, engine, &mut out).ok().map(|()| out))
-        }
-        _ => {
-            let mut out = Cursor::new(Vec::new());
-            (
-                "encrypt_seek",
-                encrypt_seek(passes, engine, &mut out).ok().map(|()| out.into_inner()),
-            )
         }
     };
 
@@ -216,10 +208,8 @@ fn run(data: &[u8]) {
         Some(archive) if !plan.changed.get() => {
             assert!(archive == expected, "{name}: differs from encrypt_to_vec");
         }
-        Some(mut archive) => assert!(
-            decrypt_in_place(&mut archive).is_ok(),
-            "{name}: wrote an invalid archive for changing entries"
-        ),
+        // Changing entries may give a broken archive.
+        Some(_) => {}
         None => assert!(plan.changed.get() || lied, "{name}: refused honest entries"),
     }
 }

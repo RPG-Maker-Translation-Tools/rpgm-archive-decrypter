@@ -11,7 +11,7 @@ repository = "https://github.com/RPG-Maker-Translation-Tools/rpgm-archive-decryp
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["wrap_help", "derive"] }
 encoding_rs = "0.8.44"
-rpgmad-lib = { version = "8.1.0", path = ".." }
+rpgmad-lib = { path = ".." }
 walkdir = "3.1.1"
 
 [lints]

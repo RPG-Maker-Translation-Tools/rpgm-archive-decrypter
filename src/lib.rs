@@ -1,13 +1,10 @@
 #![cfg_attr(not(feature = "std"), no_std)]
-#![allow(clippy::cast_possible_truncation)]
 #![cfg_attr(feature = "std", doc = include_str!("../README.md"))]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
 use core::{borrow::Borrow, fmt, iter::FusedIterator};
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
 
 mod decode;
 mod encode;
@@ -17,7 +14,7 @@ pub use decode::{DecodeError, Payload, Record, decrypt, decrypt_seek};
 pub use decode::{decrypt_alloc, decrypt_seek_alloc};
 #[cfg(feature = "alloc")]
 pub use encode::encrypt_to_vec;
-pub use encode::{EncodeError, EntrySource, encrypt, encrypt_seek, encrypt_to_slice, encrypt_uninit, encrypt_with_key};
+pub use encode::{EncodeError, EntrySource, encrypt, encrypt_to_slice, encrypt_uninit, encrypt_with_key};
 
 const ARCHIVE_HEADER: &[u8; 7] = b"RGSSAD\0";
 
@@ -41,7 +38,6 @@ pub const VXACE_RGSS3A_EXT: &str = "rgss3a";
 
 /// Archive format errors encountered during decryption.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[non_exhaustive]
 pub enum ExtractError {
     InvalidHeader([u8; 7]),
@@ -84,7 +80,6 @@ impl core::error::Error for ExtractError {}
 
 /// Archive format and buffer errors encountered during encryption.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 #[non_exhaustive]
 pub enum EncryptError {
     TooLarge,
@@ -289,183 +284,114 @@ const fn older_jump(mut count: u32) -> (u32, u32) {
     (multiplier, addend)
 }
 
-/// Archive bytes, read by position. The walkers below check an archive through this.
-trait Fields {
-    type Error: From<ExtractError>;
-
-    /// Length of the archive in bytes.
-    fn archive_len(&self) -> u64;
-
-    /// Fails with `Truncated` at `pos` unless `count` bytes from `pos` are inside the archive.
-    fn check(&self, pos: u64, count: u64) -> Result<(), Self::Error> {
-        match pos.checked_add(count) {
-            Some(end) if end <= self.archive_len() => Ok(()),
-            _ => Err(ExtractError::Truncated { offset: pos }.into()),
-        }
-    }
-
-    /// Reads encrypted bytes at `pos`.
-    fn read_at(&mut self, pos: u64, buffer: &mut [u8]) -> Result<(), Self::Error>;
-
-    fn u32_at(&mut self, pos: u64) -> Result<u32, Self::Error> {
-        let mut bytes = [0; size_of::<u32>()];
-        self.read_at(pos, &mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-}
-
-/// An archive in memory.
-struct Memory<'a>(&'a [u8]);
-
-impl Fields for Memory<'_> {
-    type Error = ExtractError;
-
-    fn archive_len(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    fn read_at(&mut self, pos: u64, buffer: &mut [u8]) -> Result<(), ExtractError> {
-        self.check(pos, buffer.len() as u64)?;
-        let pos = pos as usize;
-        buffer.copy_from_slice(&self.0[pos..pos + buffer.len()]);
+fn check(data: &[u8], pos: u64, count: u64) -> Result<(), ExtractError> {
+    if pos.checked_add(count).is_some_and(|end| end <= data.len() as u64) {
         Ok(())
+    } else {
+        Err(ExtractError::Truncated { offset: pos })
     }
 }
 
-/// An entry as its header describes it, found by the walkers. Positions are archive offsets.
-#[cfg_attr(not(feature = "std"), allow(dead_code))]
-struct Header {
-    path_pos: u64,
-    path_size: u32,
-    data_offset: u64,
-    data_size: u32,
+fn u32_at(data: &[u8], pos: u64) -> Result<u32, ExtractError> {
+    check(data, pos, 4)?;
+    let start = pos as usize;
+    Ok(u32::from_le_bytes(data[start..start + 4].try_into().unwrap()))
 }
 
-/// Reads the XP/VX entry header at `pos`, where the walk's key is `key`. Returns the header and the key after it
-fn older_record<F: Fields>(fields: &mut F, pos: u64, mut key: u32) -> Result<(Header, u32), F::Error> {
-    let path_size = fields.u32_at(pos)? ^ key;
-    key = step_older(key);
-    let path_pos = pos + size_of::<u32>() as u64;
-    fields.check(path_pos, u64::from(path_size))?;
-
-    let (multiplier, addend) = older_jump(path_size);
-    key = key.wrapping_mul(multiplier).wrapping_add(addend);
-    let data_size_pos = path_pos + u64::from(path_size);
-    let data_size = fields.u32_at(data_size_pos)? ^ key;
-    key = step_older(key);
-    let data_offset = data_size_pos + size_of::<u32>() as u64;
-    fields.check(data_offset, u64::from(data_size))?;
-
-    let header = Header {
-        path_pos,
-        path_size,
-        data_offset,
-        data_size,
-    };
-    Ok((header, key))
-}
-
-/// Walks the XP/VX entry stream from its first byte to the end of the archive, without decrypting it, so [`Entries`]
-/// can't run out of bounds. `each` gets every entry in order. Returns the entry count.
-fn walk_older<F: Fields>(
-    fields: &mut F,
-    mut each: impl FnMut(&mut F, Header) -> Result<(), F::Error>,
-) -> Result<usize, F::Error> {
-    let end = fields.archive_len();
+/// Checks XP/VX entries without decrypting them so [`Entries`] can't run out of bounds. Returns the entry count.
+fn walk_older(data: &[u8]) -> Result<usize, ExtractError> {
     let mut key = OLDER_DECRYPTION_KEY;
     let mut pos = ARCHIVE_HEADER.len() as u64 + 1;
     let mut count = 0;
 
-    while pos != end {
+    while pos != data.len() as u64 {
         if count == MAX_ENTRIES {
-            return Err(ExtractError::TooManyEntries.into());
+            return Err(ExtractError::TooManyEntries);
         }
 
-        let (header, next_key) = older_record(fields, pos, key)?;
-        pos = header.data_offset + u64::from(header.data_size);
-        each(fields, header)?;
-        key = next_key;
+        let path_size = u32_at(data, pos)? ^ key;
+        pos += 4;
+        check(data, pos, u64::from(path_size))?;
+        pos += u64::from(path_size);
+
+        let (multiplier, addend) = older_jump(path_size);
+        key = step_older(key).wrapping_mul(multiplier).wrapping_add(addend);
+        let data_size = u64::from(u32_at(data, pos)? ^ key);
+        key = step_older(key);
+        pos += 4;
+        check(data, pos, data_size)?;
+        pos += data_size;
         count += 1;
     }
 
     Ok(count)
 }
 
-/// Reads the offset of the VX Ace table record at `pos`. It is 0 at the terminator.
-fn vxace_offset<F: Fields>(fields: &mut F, pos: u64, key: u32) -> Result<u64, F::Error> {
-    Ok(u64::from(fields.u32_at(pos)? ^ key))
+/// The placement rules for VX Ace table records, which every decoder applies as it reads them: contents follow the
+/// table in entry order, without overlap.
+#[derive(Default)]
+struct TableCheck {
+    min_offset: u64,
+    first_offset: Option<u64>,
 }
 
-/// Reads the VX Ace table record at `pos`, whose content starts at `offset`.
-fn vxace_header<F: Fields>(fields: &mut F, pos: u64, key: u32, offset: u64) -> Result<Header, F::Error> {
-    let mut record = [0; 3 * size_of::<u32>()];
-    fields.check(pos + 12, size_of::<u32>() as u64)?;
-    fields.read_at(pos + 4, &mut record)?;
-    let [data_size, _entry_key, path_size] = core::array::from_fn(|index| {
-        let start = index * size_of::<u32>();
-        u32::from_le_bytes(record[start..start + size_of::<u32>()].try_into().unwrap()) ^ key
-    });
-    let path_pos = pos + VXACE_RECORD_SIZE as u64;
-    fields.check(path_pos, u64::from(path_size))?;
+impl TableCheck {
+    /// Checks that a record, at `pos` in the table, doesn't start inside the previous one's content.
+    fn record(&mut self, pos: u64, offset: u64, size: u64) -> Result<(), ExtractError> {
+        self.first_offset.get_or_insert(offset);
+        if offset < self.min_offset {
+            return Err(ExtractError::Corrupt { offset: pos });
+        }
 
-    Ok(Header {
-        path_pos,
-        path_size,
-        data_offset: offset,
-        data_size,
-    })
+        self.min_offset = offset + size;
+        Ok(())
+    }
+
+    /// Checks that contents start after the 4-byte terminator, if the table ended at `table_end`. A table that
+    /// is still being read can only grow, so this also holds for a shorter prefix of it.
+    fn contents_start(&self, table_end: u64) -> Result<(), ExtractError> {
+        if self
+            .first_offset
+            .is_some_and(|offset| offset < table_end + size_of::<u32>() as u64)
+        {
+            return Err(ExtractError::Corrupt {
+                offset: VXACE_TABLE_START,
+            });
+        }
+
+        Ok(())
+    }
 }
 
 /// Walks the VX Ace entry table and checks the contents it points to, without decrypting them, so [`Entries`] can't
 /// run out of bounds. Contents must follow the table in entry order, without overlap, as RPG Maker and [`encrypt`] lay
-/// them out. That lets [`Entries`] hand out each region as its own `&mut` borrow. `each` gets every entry in table
-/// order. Returns the table's end offset and the entry count.
-// shortcut: an archive that shares or reorders entry contents is rejected as `Corrupt`; supporting one needs a
-// copying or index-based iterator, add it if such archives turn up in the wild.
-fn walk_vxace<F: Fields>(
-    fields: &mut F,
-    key: u32,
-    mut each: impl FnMut(&mut F, Header) -> Result<(), F::Error>,
-) -> Result<(u64, usize), F::Error> {
+/// them out. That lets [`Entries`] hand out each region as its own `&mut` borrow.
+/// Returns the table's end offset and the entry count.
+fn walk_vxace(data: &[u8], key: u32) -> Result<(u64, usize), ExtractError> {
     let mut pos = VXACE_TABLE_START;
     let mut count = 0;
-    let mut first_offset = None;
-    let mut min_offset = 0;
-    let mut payload_result = Ok(());
+    let mut check_table = TableCheck::default();
     loop {
-        let offset = vxace_offset(fields, pos, key)?;
+        let offset = u64::from(u32_at(data, pos)? ^ key);
         if offset == 0 {
             break;
         }
         if count == MAX_ENTRIES {
-            return Err(ExtractError::TooManyEntries.into());
+            return Err(ExtractError::TooManyEntries);
         }
 
-        let header = vxace_header(fields, pos, key, offset)?;
-        let data_size = header.data_size;
-        let next_pos = header.path_pos + u64::from(header.path_size);
+        let path_size = u64::from(u32_at(data, pos + 12)? ^ key);
+        let path_pos = pos + VXACE_RECORD_SIZE as u64;
+        check(data, path_pos, path_size)?;
 
-        first_offset.get_or_insert(offset);
-        // Finish checking the table before returning a payload error.
-        payload_result = payload_result.and_then(|()| {
-            if offset < min_offset {
-                return Err(ExtractError::Corrupt { offset: pos }.into());
-            }
-            fields.check(offset, u64::from(data_size))?;
-            min_offset = offset + u64::from(data_size);
-            each(fields, header)
-        });
-        pos = next_pos;
+        let data_size = u64::from(u32_at(data, pos + 4)? ^ key);
+        check_table.record(pos, offset, data_size)?;
+        check(data, offset, data_size)?;
+        pos = path_pos + path_size;
         count += 1;
     }
 
-    if first_offset.is_some_and(|offset| offset < pos + size_of::<u32>() as u64) {
-        return Err(ExtractError::Corrupt {
-            offset: VXACE_TABLE_START,
-        }
-        .into());
-    }
-    payload_result?;
+    check_table.contents_start(pos)?;
     Ok((pos, count))
 }
 
@@ -522,6 +448,16 @@ impl Cipher {
         for byte in path_data {
             *byte ^= self.key as u8;
             self.update_key_older();
+        }
+    }
+
+    #[inline]
+    /// [`Self::xor_path_older`] or [`Self::xor_path_vxace`], by engine. `offset` is where `path_data` starts in the path.
+    fn xor_path(&mut self, path_data: &mut [u8], offset: usize) {
+        if self.engine.is_older() {
+            self.xor_path_older(path_data);
+        } else {
+            self.xor_path_vxace(path_data, offset);
         }
     }
 
@@ -617,27 +553,25 @@ impl<'a> Entries<'a> {
         let mut cipher = Cipher::new(engine);
 
         if engine.is_vx_ace() {
-            let key = Memory(data).u32_at(8)?;
+            let key = u32_at(data, 8)?;
             cipher.key = key;
             cipher.update_key_vxace();
 
-            let (table_end, remaining) = walk_vxace(&mut Memory(data), cipher.key, |_, _| Ok(()))?;
+            let (table_end, remaining) = walk_vxace(data, cipher.key)?;
             let table_end = table_end as usize;
 
             // The table's terminating zero offset sits between the table and the contents.
             let (head, payload) = data.split_at_mut(table_end + size_of::<u32>());
-            let (_, table_and_terminator) = head.split_at_mut(12);
-            let (table, _) = table_and_terminator.split_at_mut(table_end - 12);
 
             Ok(Self {
                 cipher,
-                table,
+                table: &mut head[VXACE_TABLE_START as usize..table_end],
                 payload,
                 payload_offset: table_end + size_of::<u32>(),
                 remaining,
             })
         } else {
-            let remaining = walk_older(&mut Memory(data), |_, _| Ok(()))?;
+            let remaining = walk_older(data)?;
 
             Ok(Self {
                 cipher,
@@ -651,21 +585,18 @@ impl<'a> Entries<'a> {
 
     fn next_entry(&mut self) -> Option<ArchiveEntry<'a>> {
         if self.cipher.engine.is_vx_ace() {
-            let mut fields = [0u32; 4];
-            for field in &mut fields {
-                let raw = take_u32(&mut self.table)?;
-                *field = self.cipher.xor_u32_vxace(raw);
-            }
-            let [offset, data_size, entry_key, path_size] = fields;
-            let (offset, data_size, path_size) = (offset as usize, data_size as usize, path_size as usize);
+            let raw = take(&mut self.table, VXACE_RECORD_SIZE)?;
+            let record = Record::parse(raw.first_chunk()?, self.cipher.key);
+            let (offset, data_size, path_size) =
+                (record.offset as usize, record.size as usize, record.path_len as usize);
 
             let path = take(&mut self.table, path_size)?;
-            self.cipher.xor_path_vxace(path, 0);
+            self.cipher.xor_path(path, 0);
 
             take(&mut self.payload, offset.checked_sub(self.payload_offset)?)?;
             let data = take(&mut self.payload, data_size)?;
             self.payload_offset = offset + data_size;
-            Cipher::xor_data(entry_key, data);
+            Cipher::xor_data(record.key, data);
 
             Some(ArchiveEntry { path, data })
         } else {
@@ -673,7 +604,7 @@ impl<'a> Entries<'a> {
             let path_size = self.cipher.xor_u32_older(raw) as usize;
 
             let path = take(&mut self.table, path_size)?;
-            self.cipher.xor_path_older(path);
+            self.cipher.xor_path(path, 0);
 
             let raw = take_u32(&mut self.table)?;
             let data_size = self.cipher.xor_u32_older(raw) as usize;
@@ -724,7 +655,6 @@ impl FusedIterator for Entries<'_> {}
 /// - [`ExtractError::Corrupt`] if entries overlap each other or the entry table, with the offset of the table record.
 /// - [`ExtractError::TooManyEntries`] if the archive holds more than 1048576 entries.
 ///
-#[cfg_attr(feature = "std", doc = "\nSee the [disk extraction example](crate#decrypt).")]
 pub fn decrypt_in_place(archive_data: &mut [u8]) -> Result<Entries<'_>, ExtractError> {
     Entries::open(archive_data)
 }

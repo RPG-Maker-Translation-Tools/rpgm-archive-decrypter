@@ -1,10 +1,3 @@
-//! A small, safe, allocating decoder and encoder written from the format description. The fuzz targets and the
-//! differential tests compare the library with it, so this file must not share code with `src/`.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Reference fixtures use low cipher bytes and bounded archive lengths."
-)]
-
 use std::io::{Read, Seek, SeekFrom};
 
 pub type Entries = Vec<(Vec<u8>, Vec<u8>)>;
@@ -115,6 +108,7 @@ pub fn reference(data: &[u8]) -> Option<Entries> {
 }
 
 /// Writes `entries` as `engine` (1 or 3) from the format description, so that `encrypt` can't agree with itself.
+#[allow(dead_code)]
 pub fn reference_encode(entries: &Entries, engine: u8) -> Vec<u8> {
     let mut out = b"RGSSAD\0".to_vec();
     out.push(engine);
@@ -165,6 +159,7 @@ pub fn reference_encode(entries: &Entries, engine: u8) -> Vec<u8> {
 
 /// Returns at most `1 + (seed + reads) % 7` bytes per read, so reads stop in the middle of words at points the input
 /// chooses.
+#[allow(dead_code)]
 pub struct Trickle<R> {
     pub inner: R,
     pub seed: usize,

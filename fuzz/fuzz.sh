@@ -5,8 +5,7 @@
 #   bash fuzz/fuzz.sh <target> [seconds]   without seconds, runs until Ctrl-C
 #
 # Targets are the bins in fuzz/Cargo.toml. Any file is a valid seed: to keep a crash as a regression
-# test, copy it into fuzz/seeds/. The corpus maintains itself (fuzz/corpus.tar.gz, if there is one,
-# is a head start for an empty corpus). Everything generated goes to $FUZZ_WORK (default ~/.cache/fuzz/<repo>).
+# test, copy it into fuzz/seeds/. The corpus maintains itself (CI carries it between runs). Everything generated goes to $FUZZ_WORK (default ~/.cache/fuzz/<repo>).
 #
 # Reported: crashes, hangs (over 5 s, and over 10 s again outside afl-fuzz), memory errors, leaks, and runaway
 # allocations (MEMORY_MB, default 2048). Findings are kept in $FUZZ_WORK/known and fail every later run until they
@@ -54,7 +53,7 @@ target=${1:?usage: fuzz.sh setup | fuzz.sh <target> [seconds]}
 seconds=${2:-}
 smoke=$((${seconds:-0} > 0 && seconds < 600))
 jobs=${JOBS:-$(nproc)}
-triple=x86_64-unknown-linux-gnu
+triple=$(rustc -vV | awk '/^host:/ {print $2}')
 corpus=$work/corpus/$target
 out=$work/out/$target
 findings=$work/findings/$target
@@ -62,7 +61,8 @@ known=$work/known/$target
 memory=${MEMORY_MB:-2048}
 
 # Inputs stay within 4 KiB, which keeps fuzzing fast. If a seed is larger, one instance may grow them to its size.
-max_len=$(find "$fuzz/seeds" -type f ! -name '.*' -printf '%s\n' 2> /dev/null | sort -n | tail -n 1)
+seeds=("$fuzz/seeds" "$fuzz"/../tests/Game.*)
+max_len=$(find "${seeds[@]}" -type f ! -name '.*' -printf '%s\n' 2> /dev/null | sort -n | tail -n 1)
 max_len=$((${max_len:-0} < 4096 ? 4096 : max_len > 1048576 ? 1048576 : max_len))
 
 # C code in dependencies gets the same instrumentation as the Rust code.
@@ -76,14 +76,14 @@ fast=$work/fast/$triple/release/$target
 if ((smoke)); then
     asan=$fast
 else
-    AFL_USE_ASAN=1 RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 build asan
+    AFL_USE_ASAN=1 RUSTFLAGS="${RUSTFLAGS:-} -Zsanitizer=address" ASAN_OPTIONS=detect_leaks=0 build asan
     asan=$work/asan/$triple/release/$target
 fi
 
-# Runs every file in a directory through the ASan binary with leak detection, which fuzzing itself can't do, and
+# Runs the supplied files and directories through the ASan binary with leak detection, which fuzzing itself can't do, and
 # prints the files that fail.
 replay() {
-    find "$1" -type f ! -name '.*' -print0 |
+    find "$@" -type f ! -name '.*' -print0 |
         ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:max_allocation_size_mb=$memory BINARY=$asan \
             xargs -0 -r -P "$jobs" -n 1 sh -c 'timeout 60 "$BINARY" < "$1" > /dev/null 2>&1 || printf "%s\n" "$1"' sh
 }
@@ -91,36 +91,38 @@ replay() {
 rm -rf "$out" "$findings"
 mkdir -p "$corpus" "$out" "$findings" "$known"
 
-# Stops with the inputs of directory $1 that still fail, kept in $findings.
+# Stops with the inputs that still fail, kept in $findings.
 check() {
-    local broken first
-    broken=$(replay "$1")
+    local label=$1 broken first
+    shift
+    broken=$(replay "$@")
     [[ -n $broken ]] || return 0
     while IFS= read -r file; do
         cp "$file" "$findings/"
     done <<< "$broken"
     first=${broken%%$'\n'*}
     ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:max_allocation_size_mb=$memory timeout 60 "$asan" < "$first" || true
-    printf '%s fails: %s\n' "$2" "$broken" >&2
+    printf '%s fails: %s\n' "$label" "$broken" >&2
     echo "reproduce: $asan < $first" >&2
     exit 1
 }
 
 # afl-fuzz only skips a crashing seed, and doesn't keep its findings for the next run, so both are checked here.
-[[ ! -d $fuzz/seeds ]] || check "$fuzz/seeds" seed
+check seed "${seeds[@]}"
 # A smoke run has no ASan binary, so it can't tell whether an earlier finding is fixed.
 if ((!smoke)); then
     fixed=$(comm -23 <(find "$known" -type f | sort) <(replay "$known" | sort))
     [[ -z $fixed ]] || xargs -d '\n' rm -f <<< "$fixed"
 fi
-check "$known" "earlier finding"
-if [[ -z $(ls -A "$corpus") && -f $fuzz/corpus.tar.gz ]]; then
-    tar -xzf "$fuzz/corpus.tar.gz" -C "$corpus"
-fi
-find "$fuzz/seeds" -type f ! -name '.*' -exec cp -f -t "$corpus" {} + 2> /dev/null || true
+check "earlier finding" "$known"
+find "${seeds[@]}" -type f ! -name '.*' -exec cp -f -t "$corpus" {} +
 [[ -n $(ls -A "$corpus") ]] || echo seed > "$corpus/seed"
 
 export AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
+# afl-fuzz would skip a corpus entry that now crashes, and cmin would drop it: report it instead.
+export AFL_CRASHING_SEEDS_AS_NEW_CRASH=1
+# The corpus is reused, so calibration can be quick and CmpLog can skip what it has already seen.
+export AFL_FAST_CAL=1 AFL_CMPLOG_ONLY_NEW=1
 
 pids=()
 start() {

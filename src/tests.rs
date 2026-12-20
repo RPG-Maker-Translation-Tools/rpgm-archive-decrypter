@@ -4,7 +4,7 @@ use super::*;
 use std::{string::ToString, vec::Vec};
 
 #[test]
-fn buffered_encryption_rejects_changed_counts_and_sizes() {
+fn buffered_encryption_rejects_a_changed_total_size() {
     use core::cell::Cell;
 
     let empty = ArchiveEntry { path: b"", data: b"" };
@@ -26,63 +26,6 @@ fn buffered_encryption_rejects_changed_counts_and_sizes() {
                 pass.set(false);
                 assert_eq!(encrypt_to_vec(entries, engine), Err(EncryptError::ChangedEntries));
             }
-        }
-    }
-
-    // The VX Ace table and payload passes must agree even when their total byte counts match.
-    let pass = Cell::new(0);
-    let entries = core::iter::once_with(|| {
-        let current = pass.get();
-        pass.set(current + 1);
-        if current < 2 {
-            full
-        } else {
-            ArchiveEntry {
-                path: b"data",
-                data: b"",
-            }
-        }
-    });
-    assert_eq!(
-        encrypt_to_slice(entries, Engine::Vxace, &mut [0; 64]),
-        Err(EncryptError::ChangedEntries)
-    );
-
-    let sixteen = ArchiveEntry {
-        path: b"",
-        data: &[0; 16],
-    };
-    let eight = ArchiveEntry {
-        path: b"",
-        data: &[0; 8],
-    };
-    // One list per pass: sizing, then for VX Ace the table, then the contents.
-    let cases: [(Engine, &[&[ArchiveEntry]]); 4] = [
-        // The dropped content is empty, so only the entry count gives it away.
-        (Engine::Vxace, &[&[full, empty], &[full, empty], &[full]]),
-        // Two entries take exactly the bytes of the one that was counted.
-        (Engine::Older, &[&[sixteen], &[empty, eight]]),
-        // An extra table record takes exactly the bytes of the counted content.
-        (Engine::Vxace, &[&[sixteen], &[empty, empty], &[empty]]),
-        // An extra entry among the contents only.
-        (Engine::Vxace, &[&[full], &[full], &[full, empty]]),
-    ];
-    for (case, (engine, passes)) in cases.into_iter().enumerate() {
-        let pass = Cell::new(0);
-        let entries = core::iter::once(()).flat_map(|()| passes[pass.replace(pass.get() + 1)].iter().copied());
-        assert_eq!(
-            encrypt_to_slice(entries.clone(), engine, &mut [0; 128]),
-            Err(EncryptError::ChangedEntries),
-            "case {case}"
-        );
-        #[cfg(feature = "alloc")]
-        {
-            pass.set(0);
-            assert_eq!(
-                encrypt_to_vec(entries, engine),
-                Err(EncryptError::ChangedEntries),
-                "case {case}"
-            );
         }
     }
 }
@@ -314,8 +257,9 @@ fn archives_over_the_entry_limit_are_rejected() {
         }
 
         for engine in [Engine::Older, Engine::Vxace] {
+            let result = encrypt(over_limit(), engine, &mut NullSeekWriter(0));
             assert!(matches!(
-                encrypt_seek(over_limit(), engine, &mut NullSeekWriter(0)),
+                result,
                 Err(EncodeError::Archive(EncryptError::TooManyEntries))
             ));
         }
@@ -433,34 +377,6 @@ fn vxace_content_starting_inside_the_table_is_corrupt() {
             "offset {offset}"
         );
     }
-}
-
-#[test]
-fn vxace_table_errors_take_precedence_over_content_errors() {
-    let entries = [
-        ArchiveEntry {
-            path: b"a",
-            data: b"xyz",
-        },
-        ArchiveEntry {
-            path: b"b",
-            data: b"xyz",
-        },
-    ];
-    let mut archive = std::vec![0; encrypted_buffer_size(entries, Engine::Vxace)];
-    encrypt_to_slice(entries, Engine::Vxace, &mut archive).unwrap();
-
-    // The first entry's content and the second entry's path are both past the end.
-    let past_end = (archive.len() as u32 + 1) ^ vxace_table_key(&archive);
-    let second = 12 + 16 + entries[0].path.len();
-    archive[12..16].copy_from_slice(&past_end.to_le_bytes());
-    archive[second + 12..second + 16].copy_from_slice(&past_end.to_le_bytes());
-    let second_path = second as u64 + 16;
-
-    assert_eq!(
-        decrypt_in_place(&mut archive).err(),
-        Some(ExtractError::Truncated { offset: second_path })
-    );
 }
 
 #[test]

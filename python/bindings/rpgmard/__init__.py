@@ -46,7 +46,7 @@ class ArchiveEntry:
 
     @property
     def size(self):
-        return len(self.data)
+        return memoryview(self.data).nbytes
 
     def open(self):
         return BytesIO(self.data)
@@ -55,29 +55,11 @@ class ArchiveEntry:
         return _native.path_components(bytes(self.path))
 
 
-class Entries:
-    def __init__(self, entries):
-        self._entries = iter(entries)
-        self._remaining = len(entries)
-
-    def __iter__(self):
-        return self
-
-    def __len__(self):
-        return self._remaining
-
-    def __next__(self):
-        entry = next(self._entries)
-        self._remaining -= 1
-        return entry
-
-
 class Payload(RawIOBase):
     """Read-only entry stream, valid only inside the visitor callback."""
-    def __init__(self, native, size):
+    def __init__(self, native):
         super().__init__()
         self._native = native
-        self._remaining = size
         self._thread = threading.get_ident()
 
     def readable(self):
@@ -88,17 +70,10 @@ class Payload(RawIOBase):
             raise ValueError("payload belongs to another thread")
         if self.closed:
             raise ValueError("payload is closed")
-        size = operator.index(size)
+        size = -1 if size is None else operator.index(size)
         if size < 0:
-            chunks = []
-            while self._remaining:
-                chunks.append(self.read(min(self._remaining, 65536)))
-                if not chunks[-1]:
-                    break
-            return b"".join(chunks)
-        result = self._native.read(min(size, self._remaining))
-        self._remaining -= len(result)
-        return result
+            return b"".join(iter(lambda: self.read(65536), b""))
+        return self._native.read(min(size, 65536))
 
     def readinto(self, buffer):
         view = memoryview(buffer).cast("B")
@@ -111,7 +86,7 @@ class Payload(RawIOBase):
 
 def decrypt(reader, visitor, *, seekable=False, workspace=None):
     def visit(path, size, native):
-        payload = Payload(native, size)
+        payload = Payload(native)
         try:
             visitor(path, size, payload)
         finally:
@@ -119,24 +94,28 @@ def decrypt(reader, visitor, *, seekable=False, workspace=None):
     _native.decrypt(reader, visit, seekable, workspace)
 
 
-def encrypt(entries, engine, writer, *, seekable=False):
+def encrypt(entries, engine, writer):
     sources = []
     for entry in entries:
-        if isinstance(entry, ArchiveEntry):
-            entry = ArchiveEntry(bytes(entry.path), bytes(entry.data))
         sources.append((bytes(entry.path), entry.size, entry.open))
-    _native.encrypt(sources, engine, writer, seekable)
+    _native.encrypt(sources, engine, writer)
+
+
+def _as_bytes(value):
+    # `bytes` is immutable, so the native side borrows it. Anything else, a view into a buffer the output may
+    # overwrite included, is copied.
+    return value if type(value) is bytes else bytes(value)
 
 
 def _memory_entries(entries):
-    return [(bytes(entry.path), bytes(entry.data)) for entry in entries]
+    return [(_as_bytes(entry.path), _as_bytes(entry.data)) for entry in entries]
 
 
 def decrypt_in_place(buffer):
     offsets = _native.decrypt_in_place(buffer)
     view = memoryview(buffer)
-    return Entries([ArchiveEntry(view[path:path + path_len], view[data:data + data_len])
-                    for path, path_len, data, data_len in offsets])
+    return [ArchiveEntry(view[path:path + path_len], view[data:data + data_len])
+            for path, path_len, data, data_len in offsets]
 
 
 def encrypt_into(entries, engine, buffer, *, key=0):
@@ -145,11 +124,7 @@ def encrypt_into(entries, engine, buffer, *, key=0):
 
 
 def encrypt_to_bytes(entries, engine, *, key=0):
-    entries = _memory_entries(entries)
-    size = _native.archive_size(engine, [(len(path), len(data)) for path, data in entries])
-    buffer = bytearray(size)
-    _native.encrypt_into(entries, engine, buffer, key)
-    return bytes(buffer)
+    return _native.encrypt_to_bytes(_memory_entries(entries), engine, key)
 
 
 def archive_size(engine, lengths):
@@ -157,41 +132,11 @@ def archive_size(engine, lengths):
 
 
 def encrypted_buffer_size(entries, engine):
-    return _native.encrypted_buffer_size(_memory_entries(entries), engine)
+    return _native.encrypted_buffer_size([(memoryview(entry.path).nbytes, memoryview(entry.data).nbytes) for entry in entries], engine)
 
 
-def read_exact(reader, buffer):
-    view = memoryview(buffer).cast("B")
-    if view.readonly:
-        raise TypeError("read_exact requires writable storage")
-    position = 0
-    while position < len(view):
-        try:
-            data = reader.read(len(view) - position)
-        except InterruptedError:
-            continue
-        if not isinstance(data, bytes) or len(data) > len(view) - position:
-            raise ValueError("invalid read result")
-        if not data:
-            raise EOFError("unexpected end of stream")
-        view[position:position + len(data)] = data
-        position += len(data)
-
-
-def write_all(writer, buffer):
-    view = memoryview(buffer).cast("B")
-    while view:
-        try:
-            count = operator.index(writer.write(view.tobytes()))
-        except InterruptedError:
-            continue
-        if count <= 0 or count > len(view):
-            raise ValueError("invalid write count")
-        view = view[count:]
-
-
-__all__ = ["Engine", "ArchiveEntry", "Entries", "EntrySource", "Payload", "Workspace",
+__all__ = ["Engine", "ArchiveEntry", "EntrySource", "Payload", "Workspace",
            "ExtractError", "EncryptError", "DecodeError", "EncodeError", "decrypt",
            "encrypt", "decrypt_in_place", "encrypt_into", "encrypt_to_bytes",
-           "archive_size", "encrypted_buffer_size", "read_exact", "write_all",
+           "archive_size", "encrypted_buffer_size",
            "XP_RGSSAD_EXT", "VX_RGSS2A_EXT", "VXACE_RGSS3A_EXT"]

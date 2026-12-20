@@ -22,7 +22,6 @@ impl Knobs {
     }
 
     /// A number in `0..n`, or 0 when `n` is 0.
-    #[allow(clippy::cast_possible_truncation)]
     pub const fn below(&mut self, n: usize) -> usize {
         if n == 0 { 0 } else { (self.next() % n as u64) as usize }
     }

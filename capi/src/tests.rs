@@ -4,7 +4,7 @@ use core::ptr;
 const OLDER: u32 = RpgmardEngine::Older as u32;
 const VXACE: u32 = RpgmardEngine::Vxace as u32;
 
-fn entry(path: &'static [u8], data: &'static [u8]) -> RpgmardArchiveEntry {
+const fn entry(path: &'static [u8], data: &'static [u8]) -> RpgmardArchiveEntry {
     RpgmardArchiveEntry {
         path: path.as_ptr(),
         path_len: path.len(),
@@ -34,12 +34,13 @@ fn encrypt(entries: &[RpgmardArchiveEntry], engine: u32) -> Result<Vec<u8>, Rpgm
 }
 
 /// Returns every `(path, data)` of `archive`, or the status `rpgmard_decrypter_start` failed with.
+#[allow(clippy::type_complexity)]
 fn decrypt(archive: &mut [u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RpgmardStatus> {
     let mut decrypter = mem::MaybeUninit::<RpgmardDecrypter>::uninit();
     let decrypter = decrypter.as_mut_ptr();
 
     unsafe {
-        assert!(rpgmard_decrypter_init(decrypter) == RpgmardStatus::Ok);
+        assert_eq!(rpgmard_decrypter_init(decrypter), RpgmardStatus::Ok);
 
         let status = rpgmard_decrypter_start(decrypter, archive.as_mut_ptr(), archive.len());
         if status != RpgmardStatus::Ok {
@@ -50,7 +51,7 @@ fn decrypt(archive: &mut [u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RpgmardStatus>
 
         let mut found = Vec::<(Vec<u8>, Vec<u8>)>::new();
         let mut out = entry(b"", b"");
-        while rpgmard_decrypter_next_entry(decrypter, &mut out) {
+        while rpgmard_decrypter_next_entry(decrypter, &raw mut out) {
             found.push((
                 bytes(out.path, out.path_len).to_vec(),
                 bytes(out.data, out.data_len).to_vec(),
@@ -96,7 +97,7 @@ fn decrypts_real_archives() {
             .unwrap()
             .map(|entry| (entry.path.to_vec(), entry.data.to_vec()))
             .collect();
-        assert!(found == expected);
+        assert_eq!(found, expected);
     }
 }
 
@@ -115,7 +116,7 @@ fn entries_left_counts_down() {
         let mut out = entry(b"", b"");
         for left in [3, 2, 1, 0] {
             assert_eq!(rpgmard_decrypter_entries_left(decrypter), left);
-            assert_eq!(rpgmard_decrypter_next_entry(decrypter, &mut out), left != 0);
+            assert_eq!(rpgmard_decrypter_next_entry(decrypter, &raw mut out), left != 0);
         }
     }
 }
@@ -145,15 +146,56 @@ fn null_arguments() {
     let entries = [entry(b"a", b"b")];
 
     unsafe {
-        assert!(rpgmard_decrypter_init(ptr::null_mut()) == RpgmardStatus::NullArgument);
-        assert!(rpgmard_decrypter_start(ptr::null_mut(), &mut byte, 1) == RpgmardStatus::NullArgument);
-        assert!(!rpgmard_decrypter_next_entry(ptr::null_mut(), &mut out));
+        assert_eq!(rpgmard_decrypter_init(ptr::null_mut()), RpgmardStatus::NullArgument);
+        assert_eq!(
+            rpgmard_decrypter_start(ptr::null_mut(), &raw mut byte, 1),
+            RpgmardStatus::NullArgument
+        );
+        assert!(!rpgmard_decrypter_next_entry(ptr::null_mut(), &raw mut out));
         assert_eq!(rpgmard_decrypter_entries_left(ptr::null_mut()), 0);
         assert_eq!(rpgmard_encrypted_buffer_size(ptr::null(), 1, VXACE), 0);
-        assert!(rpgmard_encrypt(ptr::null(), 1, VXACE, &mut byte, 1) == RpgmardStatus::NullArgument);
-        assert!(rpgmard_encrypt(entries.as_ptr(), 1, VXACE, ptr::null_mut(), 0) == RpgmardStatus::NullArgument);
+        assert_eq!(
+            rpgmard_encrypt(ptr::null(), 1, VXACE, &raw mut byte, 1),
+            RpgmardStatus::NullArgument
+        );
+        assert_eq!(
+            rpgmard_encrypt(entries.as_ptr(), 1, VXACE, ptr::null_mut(), 0),
+            RpgmardStatus::NullArgument
+        );
         assert_eq!(rpgmard_engine_from_extension(ptr::null(), 1), 0);
         assert!(!rpgmard_entry_path_is_safe(ptr::null(), 1));
+        rpgmard_set_panic_handler(None);
+    }
+}
+
+#[test]
+fn null_entry_pointers_with_a_length_are_rejected() {
+    let mut buffer = [0u8; 64];
+    let bad_path = [RpgmardArchiveEntry {
+        path: ptr::null(),
+        path_len: 3,
+        ..entry(b"", b"abc")
+    }];
+    let bad_data = [RpgmardArchiveEntry {
+        data: ptr::null(),
+        data_len: 3,
+        ..entry(b"a", b"")
+    }];
+
+    unsafe {
+        for entries in [&bad_path, &bad_data] {
+            assert_eq!(rpgmard_encrypted_buffer_size(entries.as_ptr(), 1, VXACE), 0);
+            assert_eq!(
+                rpgmard_encrypt(entries.as_ptr(), 1, VXACE, buffer.as_mut_ptr(), buffer.len()),
+                RpgmardStatus::NullArgument
+            );
+        }
+
+        let entries = [entry(b"a", b"b")];
+        assert_eq!(
+            rpgmard_encrypt(entries.as_ptr(), 1, VXACE, buffer.as_mut_ptr(), usize::MAX),
+            RpgmardStatus::TooLarge
+        );
     }
 }
 
@@ -165,11 +207,17 @@ fn restart_replaces_the_archive() {
     let mut decrypter = mem::MaybeUninit::<RpgmardDecrypter>::uninit();
     let decrypter = decrypter.as_mut_ptr();
     unsafe {
-        assert!(rpgmard_decrypter_init(decrypter) == RpgmardStatus::Ok);
-        assert!(rpgmard_decrypter_start(decrypter, first.as_mut_ptr(), first.len()) == RpgmardStatus::Ok);
+        assert_eq!(rpgmard_decrypter_init(decrypter), RpgmardStatus::Ok);
+        assert_eq!(
+            rpgmard_decrypter_start(decrypter, first.as_mut_ptr(), first.len()),
+            RpgmardStatus::Ok
+        );
         assert_eq!(rpgmard_decrypter_entries_left(decrypter), 2);
 
-        assert!(rpgmard_decrypter_start(decrypter, second.as_mut_ptr(), second.len()) == RpgmardStatus::Ok);
+        assert_eq!(
+            rpgmard_decrypter_start(decrypter, second.as_mut_ptr(), second.len()),
+            RpgmardStatus::Ok
+        );
         assert_eq!(rpgmard_decrypter_entries_left(decrypter), 1);
 
         // A null `out_entry` is refused without taking an entry.
@@ -177,26 +225,27 @@ fn restart_replaces_the_archive() {
         assert_eq!(rpgmard_decrypter_entries_left(decrypter), 1);
 
         let mut out = entry(b"", b"");
-        assert!(rpgmard_decrypter_next_entry(decrypter, &mut out));
+        assert!(rpgmard_decrypter_next_entry(decrypter, &raw mut out));
         assert_eq!(bytes(out.path, out.path_len), b"c");
         assert_eq!(bytes(out.data, out.data_len), b"3");
-        assert!(!rpgmard_decrypter_next_entry(decrypter, &mut out));
+        assert!(!rpgmard_decrypter_next_entry(decrypter, &raw mut out));
     }
 }
 
 #[test]
 fn rejects_invalid_arguments() {
     let entries = [entry(b"a", b"b")];
-    assert!(encrypt(&entries, 2).err() == Some(RpgmardStatus::InvalidEngine));
+    assert_eq!(encrypt(&entries, 2).err(), Some(RpgmardStatus::InvalidEngine));
     assert_eq!(unsafe { rpgmard_encrypted_buffer_size(entries.as_ptr(), 1, 2) }, 0);
 
     let mut buffer = [0u8; 1];
     let status = unsafe { rpgmard_encrypt(entries.as_ptr(), 1, VXACE, buffer.as_mut_ptr(), 1) };
-    assert!(status == RpgmardStatus::BufferTooSmall);
+    assert_eq!(status, RpgmardStatus::BufferTooSmall);
 }
 
 #[cfg(target_pointer_width = "64")]
 #[test]
+#[allow(clippy::unnecessary_struct_initialization)]
 fn too_large_archives_are_reported_not_written() {
     // Zeroed memory is only committed when touched, so five of these cost nothing.
     let big = vec![0u8; 1 << 30];
@@ -211,7 +260,7 @@ fn too_large_archives_are_reported_not_written() {
     let mut buffer = [0xAAu8; 16];
     let status = unsafe { rpgmard_encrypt(entries.as_ptr(), 5, VXACE, buffer.as_mut_ptr(), buffer.len()) };
 
-    assert!(status == RpgmardStatus::TooLarge);
+    assert_eq!(status, RpgmardStatus::TooLarge);
     assert_eq!(buffer, [0xAA; 16]);
 }
 
@@ -222,9 +271,15 @@ fn failed_start_with_null_data_drops_the_previous_archive() {
     let mut decrypter = mem::MaybeUninit::<RpgmardDecrypter>::uninit();
     let decrypter = decrypter.as_mut_ptr();
     unsafe {
-        assert!(rpgmard_decrypter_init(decrypter) == RpgmardStatus::Ok);
-        assert!(rpgmard_decrypter_start(decrypter, archive.as_mut_ptr(), archive.len()) == RpgmardStatus::Ok);
-        assert!(rpgmard_decrypter_start(decrypter, ptr::null_mut(), 0) == RpgmardStatus::NullArgument);
+        assert_eq!(rpgmard_decrypter_init(decrypter), RpgmardStatus::Ok);
+        assert_eq!(
+            rpgmard_decrypter_start(decrypter, archive.as_mut_ptr(), archive.len()),
+            RpgmardStatus::Ok
+        );
+        assert_eq!(
+            rpgmard_decrypter_start(decrypter, ptr::null_mut(), 0),
+            RpgmardStatus::NullArgument
+        );
         assert_eq!(rpgmard_decrypter_entries_left(decrypter), 0);
         assert!(!rpgmard_decrypter_next_entry(decrypter, &mut entry(b"", b"")));
     }
@@ -237,7 +292,7 @@ fn empty_archive_with_null_entry_list() {
         let mut archive = vec![0xAA; size];
 
         let status = unsafe { rpgmard_encrypt(ptr::null(), 0, engine, archive.as_mut_ptr(), archive.len()) };
-        assert!(status == RpgmardStatus::Ok);
+        assert_eq!(status, RpgmardStatus::Ok);
         assert!(decrypt(&mut archive).unwrap().is_empty());
     }
 }
@@ -290,7 +345,10 @@ fn status_messages() {
     let unknown = message(u32::MAX);
 
     // Every status up to the first unknown one has a message of its own.
-    let messages: Vec<_> = (0..).map(message).take_while(|&text| text != unknown).collect();
+    let messages: Vec<_> = (0..=u32::MAX)
+        .map(message)
+        .take_while(|&text| text != unknown)
+        .collect();
     for status in all_statuses!(
         Ok,
         InvalidHeader,
@@ -332,6 +390,7 @@ fn archive_errors_map_to_their_statuses() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn streaming_callbacks_round_trip_and_report_errors() {
     use core::ffi::c_void;
 
@@ -390,7 +449,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
             write: Some(write),
         };
         assert_eq!(
-            unsafe { rpgmard_encrypt_stream(&entry, 1, engine, writer) },
+            unsafe { rpgmard_encrypt_stream(&raw const entry, 1, engine, writer) },
             RpgmardStatus::Ok
         );
         let mut decoded = Vec::<u8>::new();
@@ -401,7 +460,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
                 reader(input),
                 [0u8].as_mut_ptr(),
                 path_cap,
-                &mut records,
+                &raw mut records,
                 1,
                 ctx,
                 Some(visit),
@@ -426,18 +485,21 @@ fn streaming_callbacks_round_trip_and_report_errors() {
                 write: Some(write),
             };
             assert_eq!(
-                unsafe { rpgmard_encrypt_stream(&bad_entry, 1, engine, writer) },
+                unsafe { rpgmard_encrypt_stream(&raw const bad_entry, 1, engine, writer) },
                 RpgmardStatus::ChangedEntries
             );
         }
     }
 
+    #[allow(clippy::items_after_statements)]
     unsafe extern "C" fn fail_write(_ctx: *mut c_void, _src: *const u8, _size: usize) -> usize {
         usize::MAX
     }
+    #[allow(clippy::items_after_statements)]
     unsafe extern "C" fn fail_read(_ctx: *mut c_void, _dst: *mut u8, _size: usize) -> usize {
         usize::MAX
     }
+    #[allow(clippy::items_after_statements)]
     unsafe extern "C" fn abort_visit(
         _ctx: *mut c_void,
         _name: *const u8,
@@ -461,7 +523,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
         write: Some(write),
     };
     assert_eq!(
-        unsafe { rpgmard_encrypt_stream(&entry, 1, VXACE, ok_writer()) },
+        unsafe { rpgmard_encrypt_stream(&raw const entry, 1, VXACE, ok_writer()) },
         RpgmardStatus::Ok
     );
 
@@ -477,7 +539,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
         write: Some(fail_write),
     };
     assert_eq!(
-        unsafe { rpgmard_encrypt_stream(&fail_entry, 1, VXACE, fail_writer) },
+        unsafe { rpgmard_encrypt_stream(&raw const fail_entry, 1, VXACE, fail_writer) },
         RpgmardStatus::IoError
     );
 
@@ -486,7 +548,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
         write: None,
     };
     assert_eq!(
-        unsafe { rpgmard_encrypt_stream(&entry, 1, VXACE, null_writer) },
+        unsafe { rpgmard_encrypt_stream(&raw const entry, 1, VXACE, null_writer) },
         RpgmardStatus::NullArgument
     );
     assert_eq!(
@@ -500,7 +562,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
         reader: reader(&mut [].as_slice()),
     };
     assert_eq!(
-        unsafe { rpgmard_encrypt_stream(&null_path_entry, 1, VXACE, ok_writer()) },
+        unsafe { rpgmard_encrypt_stream(&raw const null_path_entry, 1, VXACE, ok_writer()) },
         RpgmardStatus::NullArgument
     );
     let null_read_entry = RpgmardStreamEntry {
@@ -513,7 +575,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
         },
     };
     assert_eq!(
-        unsafe { rpgmard_encrypt_stream(&null_read_entry, 1, VXACE, ok_writer()) },
+        unsafe { rpgmard_encrypt_stream(&raw const null_read_entry, 1, VXACE, ok_writer()) },
         RpgmardStatus::NullArgument
     );
 
@@ -525,7 +587,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
                 reader(&mut archive.as_slice()),
                 paths.as_mut_ptr(),
                 1,
-                &mut records,
+                &raw mut records,
                 1,
                 ptr::null_mut(),
                 Some(abort_visit),
@@ -542,7 +604,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
                 },
                 paths.as_mut_ptr(),
                 1,
-                &mut records,
+                &raw mut records,
                 1,
                 ptr::null_mut(),
                 Some(visit),
@@ -556,7 +618,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
                 reader(&mut archive.as_slice()),
                 paths.as_mut_ptr(),
                 1,
-                &mut records,
+                &raw mut records,
                 1,
                 ptr::null_mut(),
                 None,
@@ -573,7 +635,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
                 },
                 paths.as_mut_ptr(),
                 1,
-                &mut records,
+                &raw mut records,
                 1,
                 ptr::null_mut(),
                 Some(visit),
@@ -587,7 +649,7 @@ fn streaming_callbacks_round_trip_and_report_errors() {
                 reader(&mut archive.as_slice()),
                 ptr::null_mut(),
                 1,
-                &mut records,
+                &raw mut records,
                 1,
                 ptr::null_mut(),
                 Some(visit),
@@ -612,18 +674,13 @@ fn streaming_callbacks_round_trip_and_report_errors() {
 }
 
 #[test]
-fn seek_callbacks_round_trip_and_check_nulls() {
-    use std::io::{Cursor, Read as _, SeekFrom, Write as _};
+fn seek_decrypt_callbacks_and_nulls() {
+    use std::io::{Cursor, Read as _, SeekFrom};
 
     unsafe extern "C" fn read_cursor(ctx: *mut core::ffi::c_void, buf: *mut u8, len: usize) -> usize {
         let cursor = unsafe { &mut *ctx.cast::<Cursor<&[u8]>>() };
         let dst = unsafe { slice::from_raw_parts_mut(buf, len) };
         cursor.read(dst).unwrap_or(usize::MAX)
-    }
-    unsafe extern "C" fn write_cursor(ctx: *mut core::ffi::c_void, buf: *const u8, len: usize) -> usize {
-        let cursor = unsafe { &mut *ctx.cast::<Cursor<Vec<u8>>>() };
-        let src = unsafe { slice::from_raw_parts(buf, len) };
-        cursor.write(src).unwrap_or(usize::MAX)
     }
     unsafe extern "C" fn seek_cursor<T: std::io::Seek>(
         ctx: *mut core::ffi::c_void,
@@ -642,13 +699,6 @@ fn seek_callbacks_round_trip_and_check_nulls() {
         };
         unsafe { *out_pos = new_pos };
         true
-    }
-    unsafe extern "C" fn read_slice(ctx: *mut core::ffi::c_void, buf: *mut u8, len: usize) -> usize {
-        let slice_ref = unsafe { &mut *ctx.cast::<&[u8]>() };
-        let n = len.min(slice_ref.len());
-        unsafe { ptr::copy_nonoverlapping(slice_ref.as_ptr(), buf, n) };
-        *slice_ref = &slice_ref[n..];
-        n
     }
     unsafe extern "C" fn collect(
         ctx: *mut core::ffi::c_void,
@@ -673,45 +723,7 @@ fn seek_callbacks_round_trip_and_check_nulls() {
     }
 
     for engine in [OLDER, VXACE] {
-        let mut payload1: &[u8] = b"hello";
-        let mut payload2: &[u8] = b"world!";
-        let stream_entries = [
-            RpgmardStreamEntry {
-                path: b"first".as_ptr(),
-                path_len: 5,
-                size: payload1.len() as u32,
-                reader: RpgmardReader {
-                    context: (&raw mut payload1).cast(),
-                    read: Some(read_slice),
-                },
-            },
-            RpgmardStreamEntry {
-                path: b"second".as_ptr(),
-                path_len: 6,
-                size: payload2.len() as u32,
-                reader: RpgmardReader {
-                    context: (&raw mut payload2).cast(),
-                    read: Some(read_slice),
-                },
-            },
-        ];
-
-        let mut out = Cursor::new(Vec::<u8>::new());
-        let status = unsafe {
-            rpgmard_encrypt_seek(
-                stream_entries.as_ptr(),
-                stream_entries.len(),
-                engine,
-                RpgmardSeekWriter {
-                    context: (&raw mut out).cast(),
-                    write: Some(write_cursor),
-                    seek: Some(seek_cursor::<Cursor<Vec<u8>>>),
-                },
-            )
-        };
-        assert_eq!(status, RpgmardStatus::Ok);
-
-        let archive = out.into_inner();
+        let archive = encrypt(&[entry(b"first", b"hello"), entry(b"second", b"world!")], engine).unwrap();
         let mut in_cursor = Cursor::new(archive.as_slice());
         // Single-path buffer of 6 bytes (less than 5 + 6 = 11 total path bytes), zero records.
         let mut path_buf = [0u8; 6];
@@ -739,21 +751,6 @@ fn seek_callbacks_round_trip_and_check_nulls() {
         );
     }
 
-    assert_eq!(
-        unsafe {
-            rpgmard_encrypt_seek(
-                ptr::null(),
-                0,
-                VXACE,
-                RpgmardSeekWriter {
-                    context: ptr::null_mut(),
-                    write: None,
-                    seek: None,
-                },
-            )
-        },
-        RpgmardStatus::NullArgument
-    );
     assert_eq!(
         unsafe {
             rpgmard_decrypt_seek(

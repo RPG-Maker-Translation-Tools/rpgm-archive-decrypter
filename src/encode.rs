@@ -1,6 +1,22 @@
+//! Pack entries into an archive. [`encrypt`] writes to a stream,
+//! [`encrypt_to_slice`] and [`encrypt_uninit`] fill your buffer and [`encrypt_to_vec`]
+//! allocates one. Implement [`EntrySource`] to read payloads on demand, and use
+//! [`encrypt_with_key`] to choose the VX Ace key.
+//!
+//! ```
+//! use rpgmad_lib::{ArchiveEntry, Engine, encrypt, encrypt_to_slice};
+//!
+//! let entry = ArchiveEntry { path: b"Data\\Items.rvdata2", data: b"items" };
+//! let mut bytes = [0; 128];
+//! let archive = encrypt_to_slice([entry], Engine::Vxace, &mut bytes).unwrap();
+//!
+//! let mut streamed = [0; 128];
+//! encrypt([entry], Engine::Vxace, &mut &mut streamed[..]).unwrap();
+//! assert_eq!(archive, &streamed[..archive.len()]);
+//! ```
+
 use super::{
-    ARCHIVE_HEADER, ArchiveEntry, Cipher, ENCRYPTION_KEY, EncryptError, Engine, VXACE_RECORD_SIZE, VXACE_TABLE_START,
-    archive_size, buffered_size, io,
+    ARCHIVE_HEADER, ArchiveEntry, Cipher, ENCRYPTION_KEY, EncryptError, Engine, archive_size, buffered_size, io,
 };
 use core::{borrow::Borrow, fmt, mem::MaybeUninit, ptr, slice};
 
@@ -14,10 +30,6 @@ pub trait EntrySource {
     /// # Errors
     /// Returns the source error if the payload cannot be opened.
     fn open(&self) -> io::Result<impl io::Read>;
-    #[doc(hidden)]
-    fn data_slice(&self) -> Option<&[u8]> {
-        None
-    }
 }
 
 impl EntrySource for ArchiveEntry<'_> {
@@ -30,9 +42,6 @@ impl EntrySource for ArchiveEntry<'_> {
     fn open(&self) -> io::Result<impl io::Read> {
         Ok(self.data)
     }
-    fn data_slice(&self) -> Option<&[u8]> {
-        Some(self.data)
-    }
 }
 impl<T: EntrySource + ?Sized> EntrySource for &T {
     fn path(&self) -> &[u8] {
@@ -43,9 +52,6 @@ impl<T: EntrySource + ?Sized> EntrySource for &T {
     }
     fn open(&self) -> io::Result<impl io::Read> {
         (**self).open()
-    }
-    fn data_slice(&self) -> Option<&[u8]> {
-        (**self).data_slice()
     }
 }
 
@@ -75,60 +81,71 @@ impl fmt::Display for EncodeError {
 }
 impl core::error::Error for EncodeError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(match self {
-            Self::Archive(err) => err,
-            Self::Io(err) => err,
-        })
+        // `Display` already shows the inner error, so the chain continues from its source.
+        match self {
+            Self::Archive(err) => err.source(),
+            Self::Io(err) => err.source(),
+        }
     }
 }
 
 struct Layout {
     size: u32,
     payload: u32,
-    count: usize,
 }
 fn layout<I: Iterator<Item = impl EntrySource>>(entries: I, engine: Engine) -> Result<Layout, EncryptError> {
-    let mut count = 0;
     let mut payload = 0u32;
     let size = archive_size(
         engine,
         entries.map(|entry| {
-            count += 1;
             let len = entry.size();
             // archive_size rejects any length or total beyond u32.
             payload = payload.wrapping_add(len as u32);
             (entry.path().len(), len)
         }),
     )?;
-    Ok(Layout { size, payload, count })
+    Ok(Layout { size, payload })
 }
 
-trait Output {
+/// What [`Stream`] gathers before writing. Without `std` it stays small, as stacks there often are.
+const STREAM_BUFFER: usize = if cfg!(feature = "std") { 32 * 1024 } else { 8 * 1024 };
+
+trait Output<E> {
     fn put(&mut self, buf: &[u8]) -> Result<(), EncodeError>;
     fn put_path(&mut self, cipher: &mut Cipher, bytes: &[u8]) -> Result<(), EncodeError>;
-    fn put_payload(&mut self, key: u32, size: usize, entry: &impl EntrySource) -> Result<(), EncodeError>;
-    fn check_record(&self, _pos: u32, _record: &[u8; 16]) -> Result<(), EncryptError> {
-        Ok(())
-    }
-    fn flush(&mut self) -> Result<(), EncodeError> {
+    fn put_payload(&mut self, key: u32, size: usize, entry: &E) -> Result<(), EncodeError>;
+    fn finish(&mut self) -> Result<(), EncodeError> {
         Ok(())
     }
 }
 struct Stream<'a, W: ?Sized> {
     writer: &'a mut W,
-    buf: [u8; 8192],
+    buf: [u8; STREAM_BUFFER],
     len: usize,
+    flushed: u64,
+    size: u32,
 }
 impl<'a, W: io::Write + ?Sized> Stream<'a, W> {
-    const fn new(writer: &'a mut W) -> Self {
+    #[allow(clippy::large_stack_arrays)]
+    const fn new(writer: &'a mut W, size: u32) -> Self {
         Self {
             writer,
-            buf: [0; 8192],
+            buf: [0; STREAM_BUFFER],
             len: 0,
+            flushed: 0,
+            size,
         }
     }
+    fn flush(&mut self) -> Result<(), EncodeError> {
+        if self.len != 0 {
+            io::write_all(self.writer, &self.buf[..self.len])?;
+            self.flushed += self.len as u64;
+            self.len = 0;
+        }
+        Ok(())
+    }
 }
-impl<W: io::Write + ?Sized> Output for Stream<'_, W> {
+impl<W: io::Write + ?Sized, E: EntrySource> Output<E> for Stream<'_, W> {
     fn put(&mut self, src: &[u8]) -> Result<(), EncodeError> {
         if self.len + src.len() <= self.buf.len() {
             self.buf[self.len..self.len + src.len()].copy_from_slice(src);
@@ -150,40 +167,14 @@ impl<W: io::Write + ?Sized> Output for Stream<'_, W> {
             let (head, tail) = bytes.split_at(n);
             let dst = &mut self.buf[self.len..self.len + n];
             dst.copy_from_slice(head);
-            if cipher.engine.is_older() {
-                cipher.xor_path_older(dst);
-            } else {
-                cipher.xor_path_vxace(dst, done);
-            }
+            cipher.xor_path(dst, done);
             self.len += n;
             done += n;
             bytes = tail;
         }
         Ok(())
     }
-    fn put_payload(&mut self, mut key: u32, size: usize, entry: &impl EntrySource) -> Result<(), EncodeError> {
-        if let Some(mut bytes) = entry.data_slice() {
-            if bytes.len() != size {
-                return Err(EncryptError::ChangedEntries.into());
-            }
-            while !bytes.is_empty() {
-                let mut avail = self.buf.len() - self.len;
-                if avail < 4 {
-                    self.flush()?;
-                    avail = self.buf.len();
-                }
-                // Keep non-final chunks 4-byte aligned so Cipher::xor_data advances `key` cleanly.
-                let chunk_cap = if bytes.len() > avail { avail & !3 } else { avail };
-                let n = bytes.len().min(chunk_cap);
-                let (head, tail) = bytes.split_at(n);
-                let dst = &mut self.buf[self.len..self.len + n];
-                dst.copy_from_slice(head);
-                key = Cipher::xor_data(key, dst);
-                self.len += n;
-                bytes = tail;
-            }
-            return Ok(());
-        }
+    fn put_payload(&mut self, mut key: u32, size: usize, entry: &E) -> Result<(), EncodeError> {
         let mut reader = entry.open()?;
         let mut left = size;
         while left != 0 {
@@ -192,6 +183,7 @@ impl<W: io::Write + ?Sized> Output for Stream<'_, W> {
                 self.flush()?;
                 avail = self.buf.len();
             }
+            // Keep non-final chunks 4-byte aligned so Cipher::xor_data advances `key` cleanly.
             let chunk_cap = if left > avail { avail & !3 } else { avail };
             let n = left.min(chunk_cap);
             let dst = &mut self.buf[self.len..self.len + n];
@@ -208,10 +200,11 @@ impl<W: io::Write + ?Sized> Output for Stream<'_, W> {
         }
         Ok(())
     }
-    fn flush(&mut self) -> Result<(), EncodeError> {
-        if self.len != 0 {
-            io::write_all(self.writer, &self.buf[..self.len])?;
-            self.len = 0;
+    fn finish(&mut self) -> Result<(), EncodeError> {
+        self.flush()?;
+        // The VX Ace table and the payloads ask for sizes separately, so only the total shows that they agreed.
+        if self.flushed != u64::from(self.size) {
+            return Err(EncryptError::ChangedEntries.into());
         }
         Ok(())
     }
@@ -222,63 +215,43 @@ struct Buffer<'a> {
     written: usize,
 }
 impl Buffer<'_> {
-    fn alloc_slice(&mut self, len: usize) -> Result<&mut [MaybeUninit<u8>], EncryptError> {
+    /// Copies `src` after what's written and returns the copy.
+    fn append(&mut self, src: &[u8]) -> Result<&mut [u8], EncryptError> {
         let dst = self.bytes[self.written..]
-            .get_mut(..len)
+            .get_mut(..src.len())
             .ok_or(EncryptError::ChangedEntries)?;
-        self.written += len;
-        Ok(dst)
+        self.written += src.len();
+        // SAFETY: the exclusive destination has room for all source bytes and cannot overlap them, so the copy
+        // initializes all of it.
+        Ok(unsafe {
+            let ptr: *mut u8 = dst.as_mut_ptr().cast();
+            ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
+            slice::from_raw_parts_mut(ptr, src.len())
+        })
     }
 }
-impl Output for Buffer<'_> {
+impl Output<ArchiveEntry<'_>> for Buffer<'_> {
     fn put(&mut self, buf: &[u8]) -> Result<(), EncodeError> {
-        let dst = self.alloc_slice(buf.len())?;
-        // SAFETY: the exclusive destination has room for all source bytes and cannot overlap them.
-        unsafe {
-            ptr::copy_nonoverlapping(buf.as_ptr(), dst.as_mut_ptr().cast(), buf.len());
-        }
+        self.append(buf)?;
         Ok(())
     }
     fn put_path(&mut self, cipher: &mut Cipher, bytes: &[u8]) -> Result<(), EncodeError> {
-        let dst = self.alloc_slice(bytes.len())?;
-        // SAFETY: the exclusive destination has room for all source bytes and cannot overlap them.
-        let init = unsafe {
-            let ptr: *mut u8 = dst.as_mut_ptr().cast();
-            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-            slice::from_raw_parts_mut(ptr, bytes.len())
-        };
-        if cipher.engine.is_older() {
-            cipher.xor_path_older(init);
-        } else {
-            cipher.xor_path_vxace(init, 0);
-        }
+        cipher.xor_path(self.append(bytes)?, 0);
         Ok(())
     }
-    fn put_payload(&mut self, key: u32, size: usize, entry: &impl EntrySource) -> Result<(), EncodeError> {
-        let Some(bytes) = entry.data_slice() else {
-            unreachable!();
-        };
-        let dst = self.alloc_slice(size)?;
-        // SAFETY: the exclusive destination has room for all source bytes and cannot overlap them.
-        let init = unsafe {
-            let ptr: *mut u8 = dst.as_mut_ptr().cast();
-            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, size);
-            slice::from_raw_parts_mut(ptr, size)
-        };
-        Cipher::xor_data(key, init);
-        Ok(())
-    }
-    fn check_record(&self, pos: u32, record: &[u8; 16]) -> Result<(), EncryptError> {
-        // SAFETY: alloc_slice/put initializes every byte before written.
-        let prefix = unsafe { slice::from_raw_parts(self.bytes.as_ptr().cast(), self.written) };
-        if prefix.get(pos as usize..).and_then(|tail| tail.get(..16)) != Some(record) {
-            return Err(EncryptError::ChangedEntries);
-        }
+    fn put_payload(&mut self, key: u32, _size: usize, entry: &ArchiveEntry<'_>) -> Result<(), EncodeError> {
+        Cipher::xor_data(key, self.append(entry.data)?);
         Ok(())
     }
 }
 
-fn encode<I>(entries: I, engine: Engine, key: u32, layout: &Layout, out: &mut impl Output) -> Result<(), EncodeError>
+fn encode<I>(
+    entries: I,
+    engine: Engine,
+    key: u32,
+    layout: &Layout,
+    out: &mut impl Output<I::Item>,
+) -> Result<(), EncodeError>
 where
     I: Iterator + Clone,
     I::Item: EntrySource,
@@ -286,69 +259,32 @@ where
     let mut cipher = Cipher::new(engine);
     out.put(ARCHIVE_HEADER)?;
     out.put(&[engine as u8])?;
-    let first_data = layout.size - layout.payload;
     if engine.is_vx_ace() {
         cipher.key = key;
         out.put(&key.to_le_bytes())?;
         cipher.update_key_vxace();
-        let mut count = 0;
-        let mut offset = first_data;
-        let mut table_end = VXACE_TABLE_START as u32 + VXACE_RECORD_SIZE as u32;
+        let mut offset = layout.size - layout.payload;
         for entry in entries.clone() {
-            count += 1;
             let name = entry.path();
-            let size = u32::try_from(entry.size()).map_err(|_| EncryptError::ChangedEntries)?;
-            let len = u32::try_from(name.len()).map_err(|_| EncryptError::ChangedEntries)?;
-            out.put(&cipher.vxace_record(offset, size, len))?;
-            offset = offset.checked_add(size).ok_or(EncryptError::ChangedEntries)?;
-            table_end = table_end
-                .checked_add(16)
-                .and_then(|n| n.checked_add(len))
-                .ok_or(EncryptError::ChangedEntries)?;
-            if count > layout.count || table_end > first_data || offset > layout.size {
-                return Err(EncryptError::ChangedEntries.into());
-            }
+            let size = entry.size() as u32;
+            out.put(&cipher.vxace_record(offset, size, name.len() as u32))?;
+            offset = offset.wrapping_add(size);
             out.put_path(&mut cipher, name)?;
-        }
-        if count != layout.count || offset != layout.size || table_end != first_data {
-            return Err(EncryptError::ChangedEntries.into());
         }
         out.put(&cipher.vxace_terminator())?;
     }
 
-    let mut offset = if engine.is_older() { 8 } else { first_data };
-    let mut table_pos = VXACE_TABLE_START as u32;
-    let mut count = 0;
     for entry in entries {
-        count += 1;
-        let name = entry.path();
-        let size = u32::try_from(entry.size()).map_err(|_| EncryptError::ChangedEntries)?;
-        let len = u32::try_from(name.len()).map_err(|_| EncryptError::ChangedEntries)?;
+        let size = entry.size();
         if engine.is_older() {
-            offset = offset
-                .checked_add(8)
-                .and_then(|n| n.checked_add(len))
-                .ok_or(EncryptError::ChangedEntries)?;
-            out.put(&cipher.xor_u32_older(len).to_le_bytes())?;
+            let name = entry.path();
+            out.put(&cipher.xor_u32_older(name.len() as u32).to_le_bytes())?;
             out.put_path(&mut cipher, name)?;
-            out.put(&cipher.xor_u32_older(size).to_le_bytes())?;
-        } else {
-            out.check_record(table_pos, &cipher.vxace_record(offset, size, len))?;
-            table_pos = table_pos
-                .checked_add(16)
-                .and_then(|n| n.checked_add(len))
-                .ok_or(EncryptError::ChangedEntries)?;
+            out.put(&cipher.xor_u32_older(size as u32).to_le_bytes())?;
         }
-        offset = offset.checked_add(size).ok_or(EncryptError::ChangedEntries)?;
-        if count > layout.count || offset > layout.size {
-            return Err(EncryptError::ChangedEntries.into());
-        }
-        out.put_payload(cipher.key, size as usize, &entry)?;
+        out.put_payload(cipher.key, size, &entry)?;
     }
-    if count != layout.count || offset != layout.size || (engine.is_vx_ace() && table_pos != first_data - 16) {
-        return Err(EncryptError::ChangedEntries.into());
-    }
-    out.flush()
+    out.finish()
 }
 
 /// Emits a complete archive to a forward-only writer.
@@ -365,108 +301,16 @@ where
 {
     let iter = entries.into_iter();
     let layout = layout(iter.clone(), engine)?;
-    encode(iter, engine, ENCRYPTION_KEY, &layout, &mut Stream::new(writer))
+    encode(
+        iter,
+        engine,
+        ENCRYPTION_KEY,
+        &layout,
+        &mut Stream::new(writer, layout.size),
+    )
 }
 
-/// Emits a complete archive to a seekable writer without an up-front layout pass.
-///
-/// XP/VX writes entries in a single pass. VX Ace writes placeholder table records on the first pass, streams payloads
-/// sequentially, and seeks back to patch each table record.
-///
-/// # Errors
-/// Returns format, source, or destination errors. The destination may contain a partial archive.
-pub fn encrypt_seek<I>(
-    entries: I,
-    engine: Engine,
-    writer: &mut (impl io::Write + io::Seek + ?Sized),
-) -> Result<(), EncodeError>
-where
-    I: IntoIterator,
-    I::IntoIter: Clone,
-    I::Item: EntrySource,
-{
-    let base = writer.seek(io::SeekFrom::Current(0))?;
-    let mut out = Stream::new(writer);
-    let mut cipher = Cipher::new(engine);
-    out.put(ARCHIVE_HEADER)?;
-    out.put(&[engine as u8])?;
-    if engine.is_older() {
-        let mut pos = 8u32;
-        for (count, entry) in entries.into_iter().enumerate() {
-            if count == super::MAX_ENTRIES {
-                return Err(EncryptError::TooManyEntries.into());
-            }
-            let name = entry.path();
-            let len = u32::try_from(name.len()).map_err(|_| EncryptError::TooLarge)?;
-            let size = u32::try_from(entry.size()).map_err(|_| EncryptError::TooLarge)?;
-            pos = pos
-                .checked_add(8)
-                .and_then(|n| n.checked_add(len))
-                .and_then(|n| n.checked_add(size))
-                .ok_or(EncryptError::TooLarge)?;
-            out.put(&cipher.xor_u32_older(len).to_le_bytes())?;
-            out.put_path(&mut cipher, name)?;
-            out.put(&cipher.xor_u32_older(size).to_le_bytes())?;
-            out.put_payload(cipher.key, size as usize, &entry)?;
-        }
-        return out.flush();
-    }
-
-    let iter = entries.into_iter();
-    cipher.key = ENCRYPTION_KEY;
-    out.put(&ENCRYPTION_KEY.to_le_bytes())?;
-    cipher.update_key_vxace();
-    let mut count = 0usize;
-    let mut table_end = VXACE_TABLE_START as u32 + VXACE_RECORD_SIZE as u32;
-    for entry in iter.clone() {
-        if count == super::MAX_ENTRIES {
-            return Err(EncryptError::TooManyEntries.into());
-        }
-        count += 1;
-        let name = entry.path();
-        let len = u32::try_from(name.len()).map_err(|_| EncryptError::TooLarge)?;
-        table_end = table_end
-            .checked_add(VXACE_RECORD_SIZE as u32)
-            .and_then(|n| n.checked_add(len))
-            .ok_or(EncryptError::TooLarge)?;
-        out.put(&[0; VXACE_RECORD_SIZE])?;
-        out.put_path(&mut cipher, name)?;
-    }
-    out.put(&cipher.vxace_terminator())?;
-    out.flush()?;
-
-    let first_data = table_end;
-    let mut offset = first_data;
-    let mut table_pos = VXACE_TABLE_START as u32;
-    let mut count2 = 0usize;
-    for entry in iter {
-        count2 += 1;
-        let name = entry.path();
-        let len = u32::try_from(name.len()).map_err(|_| EncryptError::ChangedEntries)?;
-        let size = u32::try_from(entry.size()).map_err(|_| EncryptError::TooLarge)?;
-        let next_offset = offset.checked_add(size).ok_or(EncryptError::TooLarge)?;
-        let next_table_pos = table_pos
-            .checked_add(VXACE_RECORD_SIZE as u32)
-            .and_then(|n| n.checked_add(len))
-            .ok_or(EncryptError::ChangedEntries)?;
-        if count2 > count || next_table_pos > first_data {
-            return Err(EncryptError::ChangedEntries.into());
-        }
-        out.put_payload(cipher.key, size as usize, &entry)?;
-        out.flush()?;
-        out.writer.seek(io::SeekFrom::Start(base + u64::from(table_pos)))?;
-        io::write_all(out.writer, &cipher.vxace_record(offset, size, len))?;
-        out.writer.seek(io::SeekFrom::Start(base + u64::from(next_offset)))?;
-        offset = next_offset;
-        table_pos = next_table_pos;
-    }
-    if count2 != count || table_pos != first_data - VXACE_RECORD_SIZE as u32 {
-        return Err(EncryptError::ChangedEntries.into());
-    }
-    Ok(())
-}
-
-fn buffered<'a, I>(
+fn buffered<'a, 'e, I>(
     entries: I,
     engine: Engine,
     key: u32,
@@ -474,8 +318,7 @@ fn buffered<'a, I>(
     bytes: &'a mut [MaybeUninit<u8>],
 ) -> Result<&'a mut [u8], EncryptError>
 where
-    I: Iterator + Clone,
-    I::Item: EntrySource,
+    I: Iterator<Item = ArchiveEntry<'e>> + Clone,
 {
     let size = buffered_size(layout.size)?;
     let bytes = bytes.get_mut(..size).ok_or(EncryptError::BufferTooSmall)?;
@@ -485,8 +328,10 @@ where
         // Buffered callers always use infallible slice sources and the bounded Buffer sink.
         EncodeError::Io(_) => unreachable!(),
     })?;
-    debug_assert_eq!(output.written, size);
-    // SAFETY: Buffer initialized its entire prefix and encode verified the final archive size.
+    if output.written != size {
+        return Err(EncryptError::ChangedEntries);
+    }
+    // SAFETY: Buffer initialized its written prefix, which was just checked to be all `size` bytes.
     Ok(unsafe { slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), size) })
 }
 
@@ -509,6 +354,7 @@ where
     let layout = layout(iter.clone(), engine)?;
     buffered(iter, engine, key, &layout, bytes)
 }
+
 /// Encrypts into the initialized prefix of caller-owned storage.
 ///
 /// # Errors
@@ -525,6 +371,7 @@ where
 {
     encrypt_with_key(entries, engine, bytes, ENCRYPTION_KEY)
 }
+
 /// Encrypts into caller-owned storage and returns the written prefix.
 ///
 /// # Errors
@@ -540,6 +387,7 @@ where
         &mut *(core::ptr::from_mut(bytes) as *mut [MaybeUninit<u8>])
     })
 }
+
 /// Allocates exactly the required archive storage.
 ///
 /// # Errors

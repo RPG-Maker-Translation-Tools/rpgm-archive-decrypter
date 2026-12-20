@@ -154,3 +154,75 @@ fn synchronous_stream_callbacks() {
         );
     }
 }
+
+#[wasm_bindgen_test]
+fn synchronous_seek_callbacks() {
+    use js_sys::{Array, Function};
+    use rpgmard_wasm::decrypt_archive_seek;
+
+    let make_seekable = Function::new_with_args(
+        "bytes",
+        "let pos = 0; return [max => { const chunk = bytes.subarray(pos, pos + Math.min(3, max)); pos += \
+         chunk.length; return chunk; }, (offset, whence) => { pos = offset + [0, pos, bytes.length][whence]; return \
+         pos; }];",
+    );
+    let make_writer = Function::new_with_args(
+        "out",
+        "return bytes => { const n = Math.min(2, bytes.length); out.push(...bytes.subarray(0, n)); return n; }",
+    );
+    let make_visit = |out: &Array| {
+        let writer = make_writer
+            .call1(&JsValue::UNDEFINED, out)
+            .unwrap()
+            .unchecked_into::<Function>();
+        Function::new_with_args(
+            "write",
+            "let i = 0; return (path, size) => { if (path[0] !== 112 || size !== 9) throw Error('metadata'); return \
+             i++ === 0 ? null : write; }",
+        )
+        .call1(&JsValue::UNDEFINED, &writer)
+        .unwrap()
+        .unchecked_into::<Function>()
+    };
+    let plain = Uint8Array::from(&b"plaintext"[..]);
+    let name = Uint8Array::from(&b"p"[..]);
+    for engine in [Engine::Older, Engine::Vxace] {
+        let entries = vec![
+            ArchiveEntry::new(name.clone(), plain.clone()),
+            ArchiveEntry::new(name.clone(), plain.clone()),
+        ];
+        let archive = encrypt_archive(entries, engine).ok().unwrap();
+        let pair: Array = make_seekable
+            .call1(&JsValue::UNDEFINED, &archive)
+            .unwrap()
+            .unchecked_into();
+        let read: Function = pair.get(0).unchecked_into();
+        let seek: Function = pair.get(1).unchecked_into();
+        let decoded = Array::new();
+        decrypt_archive_seek(&read, &seek, &make_visit(&decoded)).unwrap();
+        assert_eq!(Uint8Array::new(&decoded).to_vec(), plain.to_vec());
+
+        if engine == Engine::Vxace {
+            let pair: Array = make_seekable
+                .call1(&JsValue::UNDEFINED, &archive)
+                .unwrap()
+                .unchecked_into();
+            let read: Function = pair.get(0).unchecked_into();
+            let throwing = Function::new_no_args("throw 42");
+            assert_eq!(
+                decrypt_archive_seek(&read, &throwing, &make_visit(&Array::new()))
+                    .unwrap_err()
+                    .as_f64(),
+                Some(42.0)
+            );
+            let pair: Array = make_seekable
+                .call1(&JsValue::UNDEFINED, &archive)
+                .unwrap()
+                .unchecked_into();
+            let read: Function = pair.get(0).unchecked_into();
+            assert!(
+                decrypt_archive_seek(&read, &Function::new_no_args("return -1"), &make_visit(&Array::new())).is_err()
+            );
+        }
+    }
+}

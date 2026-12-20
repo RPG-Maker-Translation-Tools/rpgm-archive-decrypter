@@ -1,10 +1,10 @@
 # rpgm-archive-decrypter
 
-`rpgm-archive-decrypter` extracts and creates encrypted archives of RPG Maker XP/VX/VXAce game engines. Faster and lighter than RPG Maker Decrypter. Built on [rpgmad-lib](..).
+`rpgm-archive-decrypter` extracts and creates encrypted archives of RPG Maker XP/VX/VXAce game engines.
 
-## Installation
+## Releases
 
-Binaries are in **Releases**. They require **[x86-64-v2](https://en.wikipedia.org/wiki/X86-64#Microarchitecture_levels)** support.
+Download the Windows or Linux bundle from [Releases](https://github.com/rpg-maker-translation-tools/rpgm-archive-decrypter/releases).
 
 ## Usage
 
@@ -42,10 +42,6 @@ File names are stored as UTF-8 unless `--encoding` says otherwise, e.g. `--encod
 
 If the archive already exists, `rpgmad` refuses to replace it unless `--overwrite` (or `--force`) is given.
 
-## GUI
-
-[rpgmdec](https://github.com/RPG-Maker-Translation-Tools/rpgmdec) provides the same functionality as `rpgmad` in a GUI.
-
 ## Building
 
 Requires Rust 1.88 or newer.
@@ -57,18 +53,3 @@ cargo build --release -p rpgmad
 ```
 
 The binary is `target/release/rpgmad` (`rpgmad.exe` on Windows).
-
-## Support
-
-[Me](https://github.com/savannstm), the maintainer of this project, is a poor college student from Eastern Europe.
-
-If you could, please consider supporting us through:
-
-- [Boosty](https://boosty.to/mcdeimos) (has lower fees)
-- [Ko-fi](https://ko-fi.com/savannstm)
-
-Even if you don't, we will still continue working on the project anyways.
-
-## License
-
-Licensed under [WTFPL](https://www.wtfpl.net/).

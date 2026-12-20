@@ -1,4 +1,16 @@
-//! Blocking byte streams for core-only and standard-library targets.
+//! Blocking byte streams for core-only and standard-library targets. [`Read`], [`Write`] and
+//! [`Seek`] cover every `std::io` stream when `std` is enabled. [`read_exact`] and
+//! [`write_all`] finish short transfers.
+//!
+//! ```
+//! use rpgmad_lib::io;
+//!
+//! let mut buf = [0; 5];
+//! io::write_all(&mut &mut buf[..], b"items").unwrap();
+//! let mut copy = [0; 5];
+//! io::read_exact(&mut &buf[..], &mut copy).unwrap();
+//! assert_eq!(&copy, b"items");
+//! ```
 #[cfg(feature = "std")]
 pub use std::io::{Error, ErrorKind, Result, SeekFrom};
 
@@ -154,7 +166,6 @@ pub(crate) enum ReadFailure {
     Io(Error),
 }
 impl ReadFailure {
-    #[allow(clippy::missing_const_for_fn)]
     pub(crate) fn kind(&self) -> ErrorKind {
         match self {
             Self::Eof => ErrorKind::UnexpectedEof,

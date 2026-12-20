@@ -11,7 +11,7 @@ use knobs::Knobs;
 use reference::{Entries, Trickle, reference, reference_encode};
 use rpgmad_lib::{
     ArchiveEntry, DecodeError, Engine, EntrySource, Payload, Record, decrypt, decrypt_in_place, decrypt_seek,
-    decrypt_seek_alloc, encrypt_seek, encrypt_to_vec, encrypt_with_key,
+    decrypt_seek_alloc, encrypt, encrypt_to_vec, encrypt_with_key,
 };
 use std::io::{Cursor, Read};
 use std::mem::MaybeUninit;
@@ -182,24 +182,23 @@ fn differential(data: &[u8]) {
     }
 }
 
-/// `encrypt_seek` from a non-zero position must leave what precedes it and write the same archive. Any table key must
+/// `encrypt` from a non-zero position must leave what precedes it and write the same archive. Any table key must
 /// give an archive that decrypts back to the entries.
 fn other_encoders(borrowed: &[ArchiveEntry], sources: &[Source], engine: Engine, encoded: &[u8], knobs: &mut Knobs) {
     let start = knobs.below(16);
     let mut cursor = Cursor::new(vec![0x55; start]);
     cursor.set_position(start as u64);
-    encrypt_seek(sources, engine, &mut cursor).unwrap();
+    encrypt(sources, engine, &mut cursor).unwrap();
     let written = cursor.into_inner();
     assert!(
         written[..start].iter().all(|&byte| byte == 0x55),
-        "{engine}: encrypt_seek wrote before its start"
+        "{engine}: encrypt wrote before its start"
     );
     assert!(
         written[start..] == *encoded,
-        "{engine}: encrypt_seek differs from encrypt_to_vec"
+        "{engine}: encrypt differs from encrypt_to_vec"
     );
 
-    #[allow(clippy::cast_possible_truncation)]
     let key = knobs.next() as u32;
     let mut storage = vec![MaybeUninit::new(0xAA); encoded.len() + knobs.below(4)];
     let archive = encrypt_with_key(borrowed, engine, &mut storage, key).unwrap();

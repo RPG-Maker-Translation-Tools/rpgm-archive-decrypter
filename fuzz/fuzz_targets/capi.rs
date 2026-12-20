@@ -8,9 +8,9 @@ use knobs::Knobs;
 use rpgmad_lib::{ArchiveEntry, Engine, decrypt_in_place, encrypt_to_vec};
 use rpgmard::{
     RpgmardArchiveEntry, RpgmardDecrypter, RpgmardReader, RpgmardRecord, RpgmardSeekFrom, RpgmardSeekReader,
-    RpgmardSeekWriter, RpgmardStatus, RpgmardStreamEntry, RpgmardWriter, rpgmard_decrypt_seek, rpgmard_decrypt_stream,
+    RpgmardStatus, RpgmardStreamEntry, RpgmardWriter, rpgmard_decrypt_seek, rpgmard_decrypt_stream,
     rpgmard_decrypter_entries_left, rpgmard_decrypter_init, rpgmard_decrypter_next_entry, rpgmard_decrypter_start,
-    rpgmard_encrypt, rpgmard_encrypt_seek, rpgmard_encrypt_stream, rpgmard_encrypted_buffer_size,
+    rpgmard_encrypt, rpgmard_encrypt_stream, rpgmard_encrypted_buffer_size,
 };
 use std::{ffi::c_void, mem::MaybeUninit, ptr, slice};
 
@@ -93,7 +93,7 @@ fn check_encrypt(data: &[u8]) {
         );
         assert_eq!(buffer, expected, "{engine}: C archive differs from the Rust one");
 
-        check_encrypt_streams(&chunks, engine, c_engine, &expected);
+        check_encrypt_stream(&chunks, engine, c_engine, &expected);
     }
 }
 
@@ -331,63 +331,46 @@ fn check_decrypt_streams(data: &[u8], expected: &Result<Entries, u32>) {
     check_stream("rpgmard_decrypt_seek", status, &stream, &visits, expected);
 }
 
-/// Encrypts `chunks` through both stream encoders, whose payload readers and writers transfer short counts.
-fn check_encrypt_streams(chunks: &[(&[u8], &[u8])], engine: Engine, c_engine: u32, expected: &[u8]) {
-    for seeking in [false, true] {
-        let name = if seeking {
-            "rpgmard_encrypt_seek"
-        } else {
-            "rpgmard_encrypt_stream"
+/// Encrypts `chunks` with short reads and writes.
+fn check_encrypt_stream(chunks: &[(&[u8], &[u8])], engine: Engine, c_engine: u32, expected: &[u8]) {
+    let name = "rpgmard_encrypt_stream";
+    let mut payloads: Vec<Stream> = chunks
+        .iter()
+        .enumerate()
+        .map(|(index, (_, body))| Stream::new(body.to_vec(), Knobs::new(body, index as u64), false))
+        .collect();
+    let entries: Vec<RpgmardStreamEntry> = chunks
+        .iter()
+        .zip(&mut payloads)
+        .map(|((path, body), payload)| RpgmardStreamEntry {
+            path: path.as_ptr(),
+            path_len: path.len(),
+            size: u32::try_from(body.len()).unwrap(),
+            reader: payload.reader(),
+        })
+        .collect();
+    let mut out = Stream::new(Vec::new(), Knobs::new(expected, 5), true);
+    let context = ptr::from_mut(&mut out).cast();
+    // SAFETY: `entries`, the paths and payloads they point to, and `out` outlive the call.
+    let status = unsafe {
+        let writer = RpgmardWriter {
+            context,
+            write: Some(write),
         };
-        let mut payloads: Vec<Stream> = chunks
-            .iter()
-            .enumerate()
-            .map(|(index, (_, body))| Stream::new(body.to_vec(), Knobs::new(body, index as u64), false))
-            .collect();
-        let entries: Vec<RpgmardStreamEntry> = chunks
-            .iter()
-            .zip(&mut payloads)
-            .map(|((path, body), payload)| RpgmardStreamEntry {
-                path: path.as_ptr(),
-                path_len: path.len(),
-                size: u32::try_from(body.len()).unwrap(),
-                reader: payload.reader(),
-            })
-            .collect();
-        let mut out = Stream::new(Vec::new(), Knobs::new(expected, 5 + u64::from(seeking)), true);
-        let context = ptr::from_mut(&mut out).cast();
-
-        // SAFETY: `entries`, the paths and payloads they point to, and `out` outlive the call.
-        let status = unsafe {
-            if seeking {
-                let writer = RpgmardSeekWriter {
-                    context,
-                    write: Some(write),
-                    seek: Some(seek),
-                };
-                rpgmard_encrypt_seek(entries.as_ptr(), entries.len(), c_engine, writer)
-            } else {
-                let writer = RpgmardWriter {
-                    context,
-                    write: Some(write),
-                };
-                rpgmard_encrypt_stream(entries.as_ptr(), entries.len(), c_engine, writer)
-            }
-        };
-
-        if out.failed {
-            assert!(
-                status == RpgmardStatus::IoError,
-                "{engine} {name}: a failing writer gave {}",
-                status as u32
-            );
-        } else {
-            assert!(
-                status == RpgmardStatus::Ok,
-                "{engine} {name}: refused what encrypt_to_vec wrote"
-            );
-            assert!(out.bytes == expected, "{engine} {name}: differs from encrypt_to_vec");
-        }
+        rpgmard_encrypt_stream(entries.as_ptr(), entries.len(), c_engine, writer)
+    };
+    if out.failed {
+        assert!(
+            status == RpgmardStatus::IoError,
+            "{engine} {name}: a failing writer gave {}",
+            status as u32
+        );
+    } else {
+        assert!(
+            status == RpgmardStatus::Ok,
+            "{engine} {name}: refused what encrypt_to_vec wrote"
+        );
+        assert!(out.bytes == expected, "{engine} {name}: differs from encrypt_to_vec");
     }
 }
 

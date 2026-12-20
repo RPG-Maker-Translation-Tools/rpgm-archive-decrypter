@@ -2,7 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import api from "../pkg-node/rpgmard_wasm.js";
 
 const [source, output] = process.argv.slice(2);
-if (!output) throw new Error("Usage: node node.mjs Game.rgss3a selection.rgss3a");
+if (!output) throw new Error("Usage: node basic.mjs Game.rgss3a selection.rgss3a");
 
 const entries = api.decryptArchive(await readFile(source));
 const first = entries.shift();

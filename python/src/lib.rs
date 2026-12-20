@@ -1,8 +1,16 @@
-#![allow(clippy::needless_pass_by_value, clippy::missing_errors_doc)]
+//! Iterate over decrypted entries and pack selected files into a new archive.
+//!
+//! ```python
+//! import rpgmard
+//! entries = rpgmard.decrypt_in_place(bytearray(data))
+//! output = rpgmard.encrypt_to_bytes(list(entries), rpgmard.Engine.Vxace)
+//! ```
+#![allow(clippy::needless_pass_by_value)]
 
 use pyo3::{
     exceptions::{PyException, PyValueError},
     prelude::*,
+    pybacked::PyBackedBytes,
     types::{PyByteArray, PyBytes, PyList},
 };
 use rpgmad_lib::{self as core, io};
@@ -50,7 +58,9 @@ fn encrypt_error(py: Python<'_>, err: core::EncryptError) -> PyErr {
 
 fn wrapped(py: Python<'_>, cause: PyErr, decode: bool) -> PyErr {
     let err = if decode {
-        DecodeError::new_err(cause.to_string())
+        let err = DecodeError::new_err(cause.to_string());
+        let _ = err.value(py).setattr("kind", "Archive");
+        err
     } else {
         EncodeError::new_err(cause.to_string())
     };
@@ -61,14 +71,27 @@ fn wrapped(py: Python<'_>, cause: PyErr, decode: bool) -> PyErr {
 struct Transport {
     object: Py<PyAny>,
     failure: Py<PyAny>,
+    close_on_drop: bool,
+}
+impl Drop for Transport {
+    fn drop(&mut self) {
+        if self.close_on_drop {
+            Python::attach(|py| {
+                let _ = self.object.bind(py).call_method0("close");
+            });
+        }
+    }
+}
+fn record_failure(py: Python<'_>, failure: &Py<PyAny>, err: PyErr) -> io::Error {
+    if err.is_instance_of::<pyo3::exceptions::PyInterruptedError>(py) {
+        return io::ErrorKind::Interrupted.into();
+    }
+    let _ = failure.bind(py).call_method1("append", (err.value(py),));
+    io::ErrorKind::Other.into()
 }
 impl Transport {
     fn failed(&self, py: Python<'_>, err: PyErr) -> io::Error {
-        if err.is_instance_of::<pyo3::exceptions::PyInterruptedError>(py) {
-            return io::ErrorKind::Interrupted.into();
-        }
-        let _ = self.failure.bind(py).call_method1("append", (err.value(py),));
-        io::ErrorKind::Other.into()
+        record_failure(py, &self.failure, err)
     }
 }
 impl io::Read for Transport {
@@ -138,11 +161,7 @@ impl Payload {
         let pointer = slot
             .as_mut()
             .ok_or_else(|| PyValueError::new_err("payload is closed"))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(count)
-            .map_err(|_| pyo3::exceptions::PyMemoryError::new_err("payload buffer allocation failed"))?;
-        bytes.resize(count, 0);
+        let mut bytes = vec![0; count.min(65536)];
         // SAFETY: the synchronous visitor owns this reader until Invalidate drops; the unsendable class
         // checks the creator thread and the RefCell excludes recursive access while Python I/O runs.
         let count = unsafe { (&mut **pointer).read(&mut bytes) }?;
@@ -180,12 +199,13 @@ impl Workspace {
     }
 }
 
-fn transport_error(_py: Python<'_>, failure: &Bound<'_, PyList>, err: io::Error) -> PyErr {
+fn transport_error(failure: &Bound<'_, PyList>, err: io::Error) -> PyErr {
     failure.get_item(0).map_or_else(|_| err.into(), PyErr::from_value)
 }
 
 #[pyfunction]
 #[pyo3(signature = (reader, visitor, seekable, workspace=None))]
+#[allow(clippy::transmute_ptr_to_ptr)]
 fn decrypt(
     py: Python<'_>,
     reader: Py<PyAny>,
@@ -197,14 +217,11 @@ fn decrypt(
     let mut reader = Transport {
         object: reader,
         failure: failure.clone().into_any().unbind(),
+        close_on_drop: false,
     };
     let visit = |path: &[u8], size, payload: &mut core::Payload<'_, Transport>| {
         let pointer: *mut (dyn Read + '_) = payload;
         // SAFETY: Invalidate clears the erased pointer on success, exception and unwind before payload expires.
-        #[allow(
-            clippy::transmute_ptr_to_ptr,
-            reason = "erases only the callback-scoped trait object lifetime"
-        )]
         let pointer = unsafe { std::mem::transmute::<*mut dyn Read, *mut (dyn Read + 'static)>(pointer) };
         let handle = Bound::new(
             py,
@@ -227,7 +244,7 @@ fn decrypt(
     };
     result.map_err(|err| match err {
         core::DecodeError::Visitor(err) => err,
-        core::DecodeError::Io(err) => transport_error(py, &failure, err),
+        core::DecodeError::Io(err) => transport_error(&failure, err),
         core::DecodeError::Archive(err) => wrapped(py, extract_error(py, err), true),
         core::DecodeError::WorkspaceTooSmall => {
             let err = DecodeError::new_err("insufficient metadata workspace");
@@ -252,18 +269,15 @@ impl core::EntrySource for Source {
     }
     fn open(&self) -> io::Result<impl io::Read> {
         Python::attach(|py| {
-            let adapter = Transport {
-                object: self.opener.clone_ref(py),
-                failure: self.failure.clone_ref(py),
-            };
             self.opener
                 .bind(py)
                 .call0()
                 .map(|object| Transport {
                     object: object.unbind(),
                     failure: self.failure.clone_ref(py),
+                    close_on_drop: true,
                 })
-                .map_err(|err| adapter.failed(py, err))
+                .map_err(|err| record_failure(py, &self.failure, err))
         })
     }
 }
@@ -277,13 +291,7 @@ fn engine(value: u8) -> PyResult<core::Engine> {
 }
 
 #[pyfunction]
-fn encrypt(
-    py: Python<'_>,
-    entries: Vec<(Vec<u8>, usize, Py<PyAny>)>,
-    eng: u8,
-    writer: Py<PyAny>,
-    seekable: bool,
-) -> PyResult<()> {
+fn encrypt(py: Python<'_>, entries: Vec<(Vec<u8>, usize, Py<PyAny>)>, eng: u8, writer: Py<PyAny>) -> PyResult<()> {
     let eng = engine(eng)?;
     let failure = PyList::empty(py);
     let sources: Vec<_> = entries
@@ -298,19 +306,16 @@ fn encrypt(
     let mut writer = Transport {
         object: writer,
         failure: failure.clone().into_any().unbind(),
+        close_on_drop: false,
     };
-    let result = if seekable {
-        core::encrypt_seek(&sources, eng, &mut writer)
-    } else {
-        core::encrypt(&sources, eng, &mut writer)
-    };
-    result.map_err(|err| match err {
+    core::encrypt(&sources, eng, &mut writer).map_err(|err| match err {
         core::EncodeError::Archive(err) => wrapped(py, encrypt_error(py, err), false),
-        core::EncodeError::Io(err) => transport_error(py, &failure, err),
+        core::EncodeError::Io(err) => transport_error(&failure, err),
     })
 }
 
-type MemoryEntries = Vec<(Vec<u8>, Vec<u8>)>;
+/// Borrows `bytes` objects instead of copying them.
+type MemoryEntries = Vec<(PyBackedBytes, PyBackedBytes)>;
 fn borrowed(entries: &MemoryEntries) -> impl Iterator<Item = core::ArchiveEntry<'_>> + Clone {
     entries.iter().map(|(path, data)| core::ArchiveEntry { path, data })
 }
@@ -333,6 +338,20 @@ fn encrypt_into(
     )
     .map(|bytes| bytes.len());
     result.map_err(|err| encrypt_error(py, err))
+}
+
+#[pyfunction]
+fn encrypt_to_bytes(py: Python<'_>, entries: MemoryEntries, eng: u8, key: u32) -> PyResult<Bound<'_, PyBytes>> {
+    let eng = engine(eng)?;
+    let size = core::archive_size(eng, entries.iter().map(|(path, data)| (path.len(), data.len())))
+        .map_err(|err| encrypt_error(py, err))?;
+    PyBytes::new_with(py, size as usize, |buffer| {
+        // SAFETY: MaybeUninit<u8> has u8's layout and the encoder only writes initialized bytes.
+        let buffer = unsafe { &mut *(std::ptr::from_mut(buffer) as *mut [std::mem::MaybeUninit<u8>]) };
+        core::encrypt_with_key(borrowed(&entries), eng, buffer, key)
+            .map(drop)
+            .map_err(|err| encrypt_error(py, err))
+    })
 }
 
 #[pyfunction]
@@ -360,8 +379,13 @@ fn archive_size(py: Python<'_>, eng: u8, lengths: Vec<(usize, usize)>) -> PyResu
     core::archive_size(engine(eng)?, lengths.into_iter()).map_err(|err| encrypt_error(py, err))
 }
 #[pyfunction]
-fn encrypted_buffer_size(entries: MemoryEntries, eng: u8) -> PyResult<usize> {
-    Ok(core::encrypted_buffer_size(borrowed(&entries), engine(eng)?))
+fn encrypted_buffer_size(lengths: Vec<(usize, usize)>, eng: u8) -> PyResult<usize> {
+    let eng = engine(eng)?;
+    Ok(core::archive_size(eng, lengths.into_iter())
+        .ok()
+        .and_then(|size| usize::try_from(size).ok())
+        .filter(|&size| isize::try_from(size).is_ok())
+        .unwrap_or(usize::MAX))
 }
 #[pyfunction]
 fn path_components(path: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -386,6 +410,7 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(decrypt, module)?)?;
     module.add_function(wrap_pyfunction!(encrypt, module)?)?;
     module.add_function(wrap_pyfunction!(encrypt_into, module)?)?;
+    module.add_function(wrap_pyfunction!(encrypt_to_bytes, module)?)?;
     module.add_function(wrap_pyfunction!(decrypt_in_place, module)?)?;
     module.add_function(wrap_pyfunction!(archive_size, module)?)?;
     module.add_function(wrap_pyfunction!(encrypted_buffer_size, module)?)?;

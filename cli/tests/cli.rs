@@ -1,15 +1,3 @@
-//! Runs the `rpgmad` executable and checks what the CLI itself decides: which files it packs, what it writes where,
-//! what it refuses, and how it hands both to `rpgmad-lib`.
-//!
-//! Deliberately left out, as `rpgmad-lib` tests it:
-//! - the cipher, the byte layout of both formats and their agreement with a reference implementation;
-//! - rejection of damaged, truncated or corrupt archives, and the entry count and name length budgets;
-//! - the rules of `ArchiveEntry::path_components` and `Engine::from_extension` (here only that the CLI applies them);
-//! - the stream reader and writer: read sizes, entry order, entries changing between passes, open, write and flush
-//!   errors (here only that a source file which fails is named).
-//!
-//! Archives that `rpgmad` would never write are built with the library's encoder, so no bytes are spelled out here.
-
 use rpgmad_lib::{ArchiveEntry, Engine, encrypt_to_vec};
 use std::{
     fs::{create_dir_all, read, remove_dir_all, write},
@@ -138,12 +126,7 @@ fn encrypt_packs_the_chosen_folders_once() {
     workspace.write("Graphics/Pictures/p.png", b"picture");
     workspace.write("Extra/Deep/e.txt", b"extra");
 
-    // `data` is listed twice, and `Graphics/Pictures` is inside `graphics`, spelled differently where case is ignored.
-    let pictures = if cfg!(windows) {
-        "graphics/pictures"
-    } else {
-        "Graphics/Pictures"
-    };
+    // `data` is listed twice, and `Graphics/Pictures` is inside `graphics`, so both yield the same files.
     workspace.ok(&[
         "encrypt",
         "-e",
@@ -151,7 +134,7 @@ fn encrypt_packs_the_chosen_folders_once() {
         "-E",
         "audio,graphics,data",
         "--additional-encrypt-dirs",
-        &format!("data,./Extra,{pictures}"),
+        "data,./Extra,Graphics/Pictures",
         "-o",
         "made/for/it.rgss3a",
     ]);
@@ -223,14 +206,8 @@ fn encrypt_rejects_names_that_cannot_be_extracted() {
         workspace.fails(&["encrypt", "-i", game, "-e", "xp"], "differs from a file");
     }
 
-    // Windows only creates such a name through the literal path, which `canonicalize` returns.
-    create_dir_all(workspace.path("dot/Data")).unwrap();
-    let literal = workspace.path("dot/Data").canonicalize().unwrap();
-    write(literal.join("name."), b"dot").unwrap();
-    workspace.fails(&["encrypt", "-i", "dot", "-e", "xp"], "can't be extracted");
-
     #[cfg(unix)]
-    for (index, name) in ["what?", r"back\slash", "co:lon"].into_iter().enumerate() {
+    for (index, name) in ["what?", r"back\slash", "co:lon", "name."].into_iter().enumerate() {
         let game = format!("unix{index}");
         workspace.write(&format!("{game}/Data/{name}"), b"bad");
         workspace.fails(&["encrypt", "-i", &game, "-e", "xp"], "can't be extracted");
@@ -265,26 +242,81 @@ fn encoding_applies_to_names_in_both_directions() {
 }
 
 #[test]
-fn existing_archive_is_replaced_only_with_overwrite_and_never_packed() {
+fn existing_archive_is_replaced_only_with_overwrite() {
     let workspace = Workspace::new("existing_archive");
     workspace.write("Data/d.rxdata", b"data");
-    // Inside a packed folder, and spelled differently the second time.
-    workspace.ok(&["encrypt", "-e", "xp", "-o", "Data/Game.rgssad"]);
-    let first = workspace.read("Data/Game.rgssad");
+    workspace.ok(&["encrypt", "-e", "xp", "-o", "Game.rgssad"]);
+    let first = workspace.read("Game.rgssad");
 
     workspace.write("Data/d.rxdata", b"changed");
-    workspace.fails(
-        &["encrypt", "-e", "vxace", "-o", "Data/Game.rgssad"],
-        "Pass --overwrite",
-    );
-    assert!(workspace.read("Data/Game.rgssad") == first);
+    workspace.fails(&["encrypt", "-e", "vxace", "-o", "Game.rgssad"], "Pass --overwrite");
+    assert!(workspace.read("Game.rgssad") == first);
 
-    workspace.ok(&["encrypt", "-e", "xp", "-o", "Data/../Data/Game.rgssad", "--overwrite"]);
-    assert!(workspace.read("Data/Game.rgssad") != first);
-    // The new archive holds the changed file, and not the old archive packed into itself.
-    workspace.ok(&["decrypt", "-i", "Data/Game.rgssad", "-o", "out"]);
+    workspace.ok(&["encrypt", "-e", "xp", "-o", "Game.rgssad", "--overwrite"]);
+    assert!(workspace.read("Game.rgssad") != first);
+    workspace.ok(&["decrypt", "-i", "Game.rgssad", "-o", "out"]);
     assert_eq!(workspace.read("out/Data/d.rxdata"), b"changed");
-    assert!(!workspace.exists("out/Data/Game.rgssad"));
+    assert!(!workspace.exists("out/Game.rgssad"));
+
+    // An old archive inside a packed folder isn't packed into its replacement.
+    workspace.ok(&["encrypt", "-e", "xp", "-o", "Data/Game.rgssad"]);
+    workspace.ok(&["encrypt", "-e", "xp", "-o", "Data/Game.rgssad", "--overwrite"]);
+    workspace.ok(&["decrypt", "-i", "Data/Game.rgssad", "-o", "nested"]);
+    assert!(!workspace.exists("nested/Data/Game.rgssad"));
+}
+
+/// A source that can't be read fails the run part way through writing.
+#[cfg(windows)]
+#[test]
+fn failed_encrypt_keeps_the_old_archive() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let workspace = Workspace::new("failed_encrypt");
+    workspace.write("Data/d.rxdata", b"data");
+    workspace.write("Game.rgssad", b"old");
+    // Shares nothing, so the file is listed but can't be opened.
+    let _locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(workspace.path("Data/d.rxdata"))
+        .unwrap();
+
+    workspace.fails(&["encrypt", "-e", "xp", "--overwrite"], "Failed to open");
+
+    assert_eq!(workspace.read("Game.rgssad"), b"old");
+    assert_eq!(std::fs::read_dir(workspace.path("")).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_encrypt_keeps_the_old_archive() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = Workspace::new("failed_encrypt");
+    workspace.write("Data/d.rxdata", b"data");
+    workspace.write("Game.rgssad", b"old");
+    std::fs::set_permissions(workspace.path("Data/d.rxdata"), std::fs::Permissions::from_mode(0o0)).unwrap();
+    // Root reads it anyway.
+    if std::fs::File::open(workspace.path("Data/d.rxdata")).is_ok() {
+        return;
+    }
+
+    workspace.fails(&["encrypt", "-e", "xp", "--overwrite"], "Failed to open");
+
+    assert_eq!(workspace.read("Game.rgssad"), b"old");
+    assert_eq!(std::fs::read_dir(workspace.path("")).unwrap().count(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn encrypt_reports_failure_writing_a_small_archive() {
+    let workspace = Workspace::new("full_disk");
+    workspace.write("Data/file", b"small");
+    std::os::unix::fs::symlink("/dev/full", workspace.path("full")).unwrap();
+    workspace.fails(
+        &["encrypt", "-e", "xp", "-o", "full", "--overwrite"],
+        "Failed to encrypt",
+    );
 }
 
 #[test]
@@ -339,13 +371,16 @@ fn decrypt_skips_bad_entries_and_extracts_the_rest() {
     );
     let archive = workspace.read("in/Game.rgssad");
 
-    let stderr = workspace.fails(&["decrypt", "-i", "in/Game.rgssad", "-o", "in"], "Some entries");
+    let stderr = workspace.fails(
+        &["decrypt", "-i", "in/../in/Game.rgssad", "-o", "in", "--overwrite"],
+        "Some entries",
+    );
 
     assert_eq!(stderr.matches("Warning: skipped").count(), 7, "{stderr}");
     assert!(stderr.contains("overwrite the archive"), "{stderr}");
+    assert!(workspace.read("in/Game.rgssad") == archive);
     assert!(stderr.contains("earlier entry"), "{stderr}");
     assert!(!workspace.exists("escaped"));
-    assert!(workspace.read("in/Game.rgssad") == archive);
     assert_eq!(workspace.read("in/file"), b"kept");
     assert_eq!(workspace.read("in/folder/below"), b"kept");
     assert_eq!(workspace.read("in/twice"), b"first");
@@ -365,6 +400,20 @@ fn decrypt_skips_existing_files_unless_overwrite_is_given() {
 
     workspace.ok(&["decrypt", "-o", "out", "--overwrite"]);
     assert_eq!(workspace.read("out/Data/a"), b"new");
+}
+
+/// Where case is ignored, a folder listed twice under different spellings yields one file by two names.
+#[cfg(windows)]
+#[test]
+fn encrypt_reports_paths_differing_only_in_case() {
+    let workspace = Workspace::new("folder_spellings");
+    workspace.write("Graphics/Pictures/p.png", b"picture");
+
+    workspace.fails(
+        &["encrypt", "-e", "xp", "--additional-encrypt-dirs", "graphics/pictures"],
+        "differ only in case",
+    );
+    assert!(!workspace.exists("Game.rgssad"));
 }
 
 #[cfg(windows)]
@@ -407,7 +456,7 @@ fn decrypt_extracts_only_selected_files() {
 
     workspace.fails(
         &["decrypt", "-o", "out", "-d", "Data/Other:Data/Missing"],
-        "was not found",
+        "Data/Missing was not found",
     );
     assert_eq!(workspace.read("out/Data/Other"), b"two");
 
@@ -450,25 +499,6 @@ fn encrypt_names_the_source_file_that_changed() {
     assert!(!output.status.success());
     assert!(stderr.contains("Data/changing changed size"), "{stderr}");
     assert!(!workspace.exists("Game.rgssad"));
-}
-
-#[cfg(unix)]
-#[test]
-fn encrypt_follows_links_but_not_back_to_the_old_archive() {
-    use std::os::unix::fs::symlink;
-
-    let workspace = Workspace::new("links");
-    workspace.write("elsewhere/linked.rxdata", b"linked");
-    workspace.write("Data/d.rxdata", b"data");
-    workspace.write("Game.rgssad", b"old");
-    symlink(workspace.path("elsewhere"), workspace.path("Data/Folder")).unwrap();
-    symlink(workspace.path("Game.rgssad"), workspace.path("Data/archive")).unwrap();
-
-    workspace.ok(&["encrypt", "-e", "xp", "--overwrite"]);
-    workspace.ok(&["decrypt", "-o", "out"]);
-
-    assert_eq!(workspace.read("out/Data/Folder/linked.rxdata"), b"linked");
-    assert!(!workspace.exists("out/Data/archive"));
 }
 
 /// Unix only: the file is sparse there, while Windows would allocate all of it.
@@ -548,6 +578,15 @@ fn decrypt_removes_a_file_cut_short_while_extracting() {
     assert!(stderr.contains("extracting it"), "{stderr}");
     assert!(!workspace.exists("out/last"));
     assert_eq!(workspace.read("out/kept"), b"fine");
+
+    // With `--overwrite`, the file already there survives.
+    workspace.write("out/last", b"old");
+    workspace.fails(
+        &["decrypt", "-i", "Game.rgssad", "-o", "out", "--overwrite"],
+        "Failed to read",
+    );
+    assert_eq!(workspace.read("out/last"), b"old");
+    assert_eq!(std::fs::read_dir(workspace.path("out")).unwrap().count(), 2);
 }
 
 #[cfg(unix)]

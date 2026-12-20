@@ -1,3 +1,13 @@
+//! Read archive entries in place and encrypt them into caller-provided storage.
+//!
+//! ```c
+//! RpgmardDecrypter reader;
+//! RpgmardArchiveEntry entry;
+//! if (rpgmard_decrypter_init(&reader) == RPGMARD_STATUS_OK &&
+//!     rpgmard_decrypter_start(&reader, bytes, size) == RPGMARD_STATUS_OK)
+//!     while (rpgmard_decrypter_next_entry(&reader, &entry)) printf("%zu\n", entry.data_len);
+//! ```
+
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use core::{
@@ -9,55 +19,8 @@ use rpgmad_lib::{ArchiveEntry as InnerArchiveEntry, EncryptError, Engine as Inne
 mod stream;
 pub use stream::*;
 
-#[cfg(not(feature = "std"))]
-use core::sync::atomic::{AtomicUsize, Ordering};
-
-#[cfg(not(feature = "std"))]
-static PANIC_FN: AtomicUsize = AtomicUsize::new(0);
-
-/// Replaces the library's panic behavior. Never returns.
-pub type RpgmardPanicFn = unsafe extern "C" fn() -> !;
-
-/// Registers the host's panic handler. Built without `std`, panics call it instead of trapping; with `std`,
-/// this has no effect. Optional. Call it before any other library call.
-///
-/// # Safety
-/// The handler must stay valid for the life of the process, must never return or unwind, and must not
-/// reenter the library.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rpgmard_set_panic_handler(handler: RpgmardPanicFn) {
-    #[cfg(not(feature = "std"))]
-    PANIC_FN.store(handler as usize, Ordering::Release);
-    #[cfg(feature = "std")]
-    let _ = handler;
-}
-
-// No heap types, so no_std needs only a panic handler. Doesn't link `std`, to avoid a duplicate lang item.
-#[cfg(not(feature = "std"))]
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    let handler = PANIC_FN.load(Ordering::Acquire);
-    if handler != 0 {
-        // SAFETY: the only nonzero value stored is a `RpgmardPanicFn` cast by the setter.
-        let handler: RpgmardPanicFn = unsafe { core::mem::transmute(handler) };
-        // SAFETY: the host guarantees the handler never returns or unwinds.
-        unsafe { handler() }
-    }
-
-    #[cfg(target_os = "none")]
-    loop {
-        core::hint::spin_loop();
-    }
-
-    #[cfg(not(target_os = "none"))]
-    {
-        unsafe extern "C" {
-            fn abort() -> !;
-        }
-        // SAFETY: C `abort` has no preconditions.
-        unsafe { abort() }
-    }
-}
+mod runtime;
+pub use runtime::*;
 
 // The prebuilt `core` refers to the unwinding personality, even though this build aborts on panic. Without it,
 // neither the static nor the shared library links.
@@ -407,12 +370,28 @@ unsafe fn entry_iter<'a>(
     })
 }
 
+/// Whether every entry with a non-zero `path_len`/`data_len` has a non-null `path`/`data`.
+///
+/// # Safety
+/// `entries` must be valid for reading `entries_len` values, or `entries_len` must be 0.
+unsafe fn entries_have_pointers(entries: *const RpgmardArchiveEntry, entries_len: usize) -> bool {
+    if entries_len == 0 {
+        return true;
+    }
+
+    // SAFETY: caller guarantees `entries` points to `entries_len` readable, initialized values.
+    unsafe { slice::from_raw_parts(entries, entries_len) }
+        .iter()
+        .all(|entry| (entry.path_len == 0 || !entry.path.is_null()) && (entry.data_len == 0 || !entry.data.is_null()))
+}
+
 /// Returns the size, in bytes, of the encrypted archive buffer that `rpgmard_encrypt` would produce for
 /// `entries`/`engine`. Use this to size the buffer passed to `rpgmard_encrypt`.
 ///
 /// `engine` is an `RpgmardEngine` value.
 ///
-/// Returns 0 if `engine` is invalid, or if `entries` is null and `entries_len` isn't 0. Returns `SIZE_MAX` if the archive
+/// Returns 0 if `engine` is invalid, if `entries` is null and `entries_len` isn't 0, or if an entry has a null
+/// `path`/`data` with a non-zero length. Returns `SIZE_MAX` if the archive
 /// can't be written (more than 1048576 entries, 4 GiB or more, or beyond the target's maximum slice size).
 /// Never allocates.
 ///
@@ -430,7 +409,8 @@ pub unsafe extern "C" fn rpgmard_encrypted_buffer_size(
         return 0;
     };
 
-    if entries.is_null() && entries_len != 0 {
+    // SAFETY: caller guarantees `entries` is valid for `entries_len` reads when non-null.
+    if (entries.is_null() && entries_len != 0) || !unsafe { entries_have_pointers(entries, entries_len) } {
         return 0;
     }
 
@@ -443,13 +423,14 @@ pub unsafe extern "C" fn rpgmard_encrypted_buffer_size(
 /// `out_buffer_len` must be at least the size returned by `rpgmard_encrypted_buffer_size` for the same
 /// `entries`/`engine`, or the call fails with `RPGMARD_STATUS_BUFFER_TOO_SMALL`. If the archive is 4 GiB or more
 /// or exceeds the target's maximum slice size, it fails with `RPGMARD_STATUS_TOO_LARGE`. More than 1048576 entries returns
-/// `RPGMARD_STATUS_TOO_MANY_ENTRIES`. In both cases `out_buffer` is left untouched. A null `out_buffer` returns
+/// `RPGMARD_STATUS_TOO_MANY_ENTRIES`. An `out_buffer_len` above `isize::MAX` also fails with `RPGMARD_STATUS_TOO_LARGE`,
+/// and a null `path`/`data` with a non-zero length with `RPGMARD_STATUS_NULL_ARGUMENT`. In all these cases `out_buffer` is left untouched. A null `out_buffer` returns
 /// `RPGMARD_STATUS_NULL_ARGUMENT`. The output storage may be uninitialized.
 ///
 /// # Safety
 ///
 /// Same as `rpgmard_encrypted_buffer_size`, plus `out_buffer` must be null or valid for writing `out_buffer_len`
-/// bytes, with `out_buffer_len` at most `isize::MAX`. The output buffer must be disjoint from the entries array and
+/// bytes. The output buffer must be disjoint from the entries array and
 /// all of its path and data buffers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rpgmard_encrypt(
@@ -467,6 +448,14 @@ pub unsafe extern "C" fn rpgmard_encrypt(
         return RpgmardStatus::InvalidEngine;
     };
 
+    // SAFETY: caller guarantees `entries` is valid for `entries_len` reads when non-null.
+    if !unsafe { entries_have_pointers(entries, entries_len) } {
+        return RpgmardStatus::NullArgument;
+    }
+    if out_buffer_len > isize::MAX as usize {
+        return RpgmardStatus::TooLarge;
+    }
+
     // SAFETY: caller guarantees `entries` upholds `entry_iter`'s safety contract for the duration of this call.
     let entries = unsafe { entry_iter(entries, entries_len) };
     // SAFETY: the buffer is writable and disjoint from the inputs, and MaybeUninit permits uninitialized bytes.
@@ -478,5 +467,4 @@ pub unsafe extern "C" fn rpgmard_encrypt(
 }
 
 #[cfg(all(test, feature = "std"))]
-#[allow(clippy::pedantic, clippy::nursery, clippy::type_complexity)]
 mod tests;

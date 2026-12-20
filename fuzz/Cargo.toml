@@ -2,7 +2,7 @@
 name = "rpgmad-lib-fuzz"
 version = "0.0.0"
 publish = false
-edition = "2024"
+edition.workspace = true
 
 [[bin]]
 name = "decrypt"

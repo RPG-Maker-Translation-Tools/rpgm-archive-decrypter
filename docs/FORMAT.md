@@ -9,6 +9,7 @@ only on the archive's structure, never on the plaintext.
 
 Everything here was cross-checked against this crate, its golden test vectors (section 9) and the two real archives in
 `tests/`, using a separate implementation written only from this document.
+The [Rust reference implementation](../tests/common/reference.rs) runs in the differential tests.
 
 ## Contents
 
@@ -262,8 +263,8 @@ decoders can report different offsets and deliver earlier entries before a later
 ### The VX Ace content-order rule (library policy)
 
 Each payload must start after the four-byte terminator. This crate also requires disjoint payloads in table order
-so it can decrypt them in place and return independent slices. The in-memory decoder validates the entire
-table, including its terminator, before reporting content range errors in table order.
+so it can decrypt them in place and return independent slices. The decoders check each range as they read the
+table, so an archive with several faults reports the first one found.
 
 The in-memory decoder checks the first content offset against `table_end + 4`. For each later entry, its
 offset must be at least the end of the previous payload. A violation reports `Corrupt` at that entry's record
@@ -378,8 +379,8 @@ the skip is complete.
 
 **Empty VX Ace payloads.** Reach or validate the declared start offset before returning empty content. On a
 forward-only stream, discard any gap up to that offset even when the entry size is zero. If EOF arrives before the
-offset, report truncation. If EOF is exactly at the offset, the empty entry is valid. The Rust in-memory and
-forward-only readers enforce this check. The Rust seekable decoder can accept an empty payload past EOF.
+offset, report truncation. If EOF is exactly at the offset, the empty entry is valid. All three Rust decoders
+(in-memory, forward-only, and seekable) enforce this check.
 
 See [streaming regression cases](#95-streaming-regression-cases) for examples of advancing and skipping.
 
@@ -495,7 +496,7 @@ check that your key handling is right.
   advancing, including on a seekable stream. Rust reports `Truncated { offset: 30 }`.
 - **VX Ace empty entry past EOF.** In the 118-byte archive in [section 9.2](#92-vx-ace), replace bytes `72..76`
   with `81 00 00 00` and bytes `76..80` with `03 00 00 00`. The final entry now has offset 130 and size zero.
-  Expect `Truncated { offset: 130 }` in the in-memory and forward-only readers. Using `75 00 00 00` for the
+  Expect `Truncated { offset: 130 }` in the in-memory, forward-only, and seekable readers. Using `75 00 00 00` for the
   offset field places the empty entry at EOF (118) and is valid.
 
 ## 10. Pitfalls checklist

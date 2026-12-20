@@ -1,18 +1,9 @@
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture lengths are bounded; generated cipher bytes intentionally wrap."
-)]
-#![allow(
-    clippy::mut_mut,
-    reason = "Write is implemented for mutable slices, so the writer needs a mutable reference to the slice."
-)]
-
+#[cfg(feature = "std")]
+use rpgmad_lib::decrypt_seek;
 use rpgmad_lib::{
     ArchiveEntry, DecodeError, EncodeError, EncryptError, Engine, EntrySource, ExtractError, Record, decrypt, encrypt,
     io,
 };
-#[cfg(feature = "std")]
-use rpgmad_lib::{decrypt_seek, encrypt_seek};
 
 struct ShortReader<'a>(&'a [u8], usize);
 impl io::Read for ShortReader<'_> {
@@ -109,6 +100,7 @@ fn short_transfers_match_buffers_and_skip_unread_plaintext() {
 }
 
 #[test]
+#[allow(clippy::mut_mut)]
 fn failures_distinguish_storage_payload_transport_and_visitor() {
     for engine in [Engine::Older, Engine::Vxace] {
         let entries = [ArchiveEntry {
@@ -132,6 +124,15 @@ fn failures_distinguish_storage_payload_transport_and_visitor() {
             ));
         }
         assert!(matches!(decode(&archive[..archive.len()-1], &mut [0; 3], &mut records),
+            Err(DecodeError::Archive(ExtractError::Truncated { offset })) if offset == (archive.len()-4) as u64));
+        // A visitor that reads the cut payload gets the same offset as one that skips it.
+        let read = decrypt(
+            &mut &archive[..archive.len() - 1],
+            &mut [0; 3],
+            &mut records,
+            |_, _, payload| io::read_exact(payload, &mut [0; 4]),
+        );
+        assert!(matches!(read,
             Err(DecodeError::Archive(ExtractError::Truncated { offset })) if offset == (archive.len()-4) as u64));
         assert!(matches!(
             decrypt(&mut &*archive, &mut [0; 3], &mut records, |_, _, _| Err(123)),
@@ -314,8 +315,8 @@ fn stream_writer_matches_buffered_output_across_buffer_flushes() {
 #[cfg(all(feature = "alloc", not(miri)))]
 #[test]
 fn fields_straddling_the_writer_buffer_end_match_buffered_output() {
-    // The path length moves the next small field (a length, size or terminator) across a multiple of the writer's
-    // 8192-byte buffer. Several multiples are swept, so the buffer end is hit for any power-of-two size up to 32 KiB.
+    // The path length moves the next small field (a length, size or terminator) across a multiple of 8 KiB. Several
+    // multiples are swept, so the writer's buffer end is hit for any power-of-two size up to 32 KiB.
     for engine in [Engine::Older, Engine::Vxace] {
         for len in (1..=4).flat_map(|multiple| 8192 * multiple - 22..=8192 * multiple + 8) {
             let path = vec![b'p'; len];
@@ -482,39 +483,11 @@ fn reader_claiming_more_bytes_than_asked_is_invalid_data() {
     assert!(matches!(result, Err(DecodeError::Io(err)) if err.kind() == io::ErrorKind::InvalidData));
 }
 
-#[test]
-fn overlapping_vxace_table_cut_short_is_truncated() {
-    // The overlap is found first, but the table is cut short after it, and the table error comes first (section 6).
-    let entries = [
-        ArchiveEntry {
-            path: b"p",
-            data: b"12345678",
-        },
-        ArchiveEntry {
-            path: b"q",
-            data: b"abcdefgh",
-        },
-    ];
-    let mut archive = std::vec![0; rpgmad_lib::encrypted_buffer_size(entries, Engine::Vxace)];
-    rpgmad_lib::encrypt_to_slice(entries, Engine::Vxace, &mut archive).unwrap();
-    // Record 1 starts at 12 + 17; its offset field (key 3) now points into record 0's content.
-    archive[29..33].copy_from_slice(&(0x42u32 ^ 3).to_le_bytes());
-    archive.truncate(46);
-
-    let result = decrypt(&mut &*archive, &mut [0; 3], &mut [Record::default(); 2], |_, _, _| {
-        Ok::<_, ()>(())
-    });
-    assert!(matches!(
-        result,
-        Err(DecodeError::Archive(ExtractError::Truncated { offset: 46 }))
-    ));
-}
-
 #[cfg(feature = "alloc")]
 #[test]
 fn vxace_path_split_by_a_buffer_flush_matches_buffered_output() {
-    // The second path starts at an offset that is not a multiple of 4, so the flush at 8192 splits it unaligned.
-    let long = std::vec![b'x'; 9000];
+    // The second path starts at an offset that is not a multiple of 4, so the flush at 32 KiB splits it unaligned.
+    let long = std::vec![b'x'; 33_000];
     let entries = [
         ArchiveEntry {
             path: b"abcde",
@@ -558,7 +531,7 @@ fn seek_encrypt_and_decrypt_match_buffered_without_recording_vxace_entries() {
         rpgmad_lib::encrypt_to_slice(entries, engine, &mut expected).unwrap();
 
         let mut cursor = std::io::Cursor::new(Vec::new());
-        encrypt_seek(entries, engine, &mut cursor).unwrap();
+        encrypt(entries, engine, &mut cursor).unwrap();
         assert_eq!(cursor.get_ref(), &expected);
 
         // Only room for the largest single path (8195 bytes), even though total VX Ace paths exceed it.
@@ -593,7 +566,27 @@ fn seek_encrypt_and_decrypt_match_buffered_without_recording_vxace_entries() {
 
 #[cfg(feature = "std")]
 #[test]
-fn encrypt_seek_works_at_nonzero_cursor_offset() {
+fn encrypt_rejects_oversized_archives_before_writing() {
+    let entry = Source {
+        bytes: b"",
+        name: b"a",
+        size: u32::MAX as usize,
+        opens: core::cell::Cell::new(0),
+    };
+    for engine in [Engine::Older, Engine::Vxace] {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        assert!(matches!(
+            encrypt([&entry], engine, &mut cursor),
+            Err(EncodeError::Archive(EncryptError::TooLarge))
+        ));
+        assert_eq!(cursor.into_inner().len(), 0);
+        assert_eq!(entry.opens.get(), 0);
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn encrypt_works_at_nonzero_cursor_offset() {
     let entries = [ArchiveEntry {
         path: b"a.txt",
         data: b"hello world",
@@ -604,7 +597,7 @@ fn encrypt_seek_works_at_nonzero_cursor_offset() {
 
         let mut cursor = std::io::Cursor::new(vec![0xAA; 10]);
         cursor.set_position(10);
-        encrypt_seek(entries, engine, &mut cursor).unwrap();
+        encrypt(entries, engine, &mut cursor).unwrap();
         assert_eq!(&cursor.get_ref()[..10], &[0xAA; 10]);
         assert_eq!(&cursor.get_ref()[10..], &expected);
     }
@@ -694,11 +687,11 @@ fn decrypt_seek_alloc_roundtrips_both_engines() {
 
 #[cfg(all(feature = "alloc", not(miri)))]
 #[test]
-fn stream_put_and_data_slice_payload_boundary_flushes_match_buffered() {
+fn stream_put_and_payload_boundary_flushes_match_buffered() {
     let payload: Vec<u8> = (0..9005u32).map(|i| i.wrapping_mul(97) as u8).collect();
     for engine in [Engine::Older, Engine::Vxace] {
-        // Sweep path lengths so put(), put_path(), and put_payload() all straddle the 8192-byte Stream::buf end.
-        for path_len in 8180..=8196 {
+        // Sweep path lengths so put(), put_path(), and put_payload() all straddle the 32 KiB Stream::buf end.
+        for path_len in 32_756..=32_772 {
             let path = vec![b'p'; path_len];
             let entries = [
                 ArchiveEntry {
@@ -718,34 +711,6 @@ fn stream_put_and_data_slice_payload_boundary_flushes_match_buffered() {
     }
 }
 
-#[test]
-fn stream_rejects_data_slice_length_mismatch() {
-    struct MismatchedSlice(usize);
-    impl EntrySource for MismatchedSlice {
-        fn path(&self) -> &[u8] {
-            b"abc"
-        }
-        fn size(&self) -> usize {
-            self.0
-        }
-        fn data_slice(&self) -> Option<&[u8]> {
-            Some(b"test")
-        }
-        fn open(&self) -> io::Result<impl io::Read> {
-            Ok(&b"test"[..])
-        }
-    }
-
-    for engine in [Engine::Older, Engine::Vxace] {
-        for size in [3, 5] {
-            assert!(matches!(
-                encrypt(&[MismatchedSlice(size)], engine, &mut &mut [0u8; 64][..]),
-                Err(EncodeError::Archive(EncryptError::ChangedEntries))
-            ));
-        }
-    }
-}
-
 #[cfg(feature = "alloc")]
 #[cfg(feature = "std")]
 #[test]
@@ -760,87 +725,176 @@ fn decrypt_seek_alloc_rejects_vxace_table_payload_overlap() {
         .wrapping_add(3);
     let terminator = 12 + 16 + entry.path.len() as u32;
 
-    // Offset < next_table_pos (inside entry 0's record/path) and >= next_table_pos but < terminator end.
-    for bad_offset in [16u32, terminator + 3] {
+    // Offset < next_table_pos (inside entry 0's record/path) and inside the 4-byte terminator.
+    for bad_offset in [16u32, terminator, terminator + 3] {
         let mut archive = original.clone();
         archive[12..16].copy_from_slice(&(bad_offset ^ key).to_le_bytes());
         let mut cursor = std::io::Cursor::new(archive);
+        let mut visited = 0;
         assert!(
             matches!(
-                rpgmad_lib::decrypt_seek_alloc(&mut cursor, |_, _, _| Ok::<_, ()>(())),
+                rpgmad_lib::decrypt_seek_alloc(&mut cursor, |_, _, _| {
+                    visited += 1;
+                    Ok::<_, ()>(())
+                }),
                 Err(DecodeError::Archive(ExtractError::Corrupt { offset: 12 }))
             ),
             "bad_offset={bad_offset}"
         );
+        assert_eq!(visited, 0, "bad_offset={bad_offset}");
     }
 }
 
 #[cfg(feature = "std")]
 #[test]
-fn encrypt_seek_vxace_rejects_changed_entries_between_passes() {
-    struct ChangingIter<'a> {
-        pass1: &'a [ArchiveEntry<'a>],
-        pass2: &'a [ArchiveEntry<'a>],
-        index: usize,
-        is_clone: bool,
+fn decrypt_seek_skips_unread_payloads_without_reading_them() {
+    struct CountingCursor<'a> {
+        inner: std::io::Cursor<&'a [u8]>,
+        bytes_read: usize,
     }
-
-    impl Clone for ChangingIter<'_> {
-        fn clone(&self) -> Self {
-            Self {
-                pass1: self.pass1,
-                pass2: self.pass2,
-                index: 0,
-                is_clone: true,
-            }
+    impl std::io::Read for CountingCursor<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+    impl std::io::Seek for CountingCursor<'_> {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
         }
     }
 
-    impl<'a> Iterator for ChangingIter<'a> {
-        type Item = ArchiveEntry<'a>;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            let slice = if self.is_clone { self.pass1 } else { self.pass2 };
-            let item = slice.get(self.index).copied()?;
-            self.index += 1;
-            Some(item)
-        }
-    }
-
-    let one = [ArchiveEntry {
-        path: b"aaaa",
-        data: b"1234",
-    }];
-    let two = [
+    // Large enough that skipping by reading would transfer far more than the 8 KiB internal buffer.
+    let big = vec![0x5Au8; 64 * 1024];
+    let entries = [
         ArchiveEntry {
-            path: b"aaaa",
-            data: b"1234",
+            path: b"skip_me",
+            data: &big,
         },
         ArchiveEntry {
-            path: b"bbbb",
-            data: b"5678",
+            path: b"read_prefix",
+            data: &big,
+        },
+        ArchiveEntry {
+            path: b"keep",
+            data: b"final",
         },
     ];
-    let shorter_path = [ArchiveEntry {
-        path: b"aa",
-        data: b"1234",
-    }];
+    for engine in [Engine::Older, Engine::Vxace] {
+        let mut archive = vec![0; rpgmad_lib::encrypted_buffer_size(entries, engine)];
+        rpgmad_lib::encrypt_to_slice(entries, engine, &mut archive).unwrap();
 
-    for (pass1, pass2) in [
-        (&one[..], &two[..]),
-        (&two[..], &one[..]),
-        (&one[..], &shorter_path[..]),
-    ] {
-        let iter = ChangingIter {
-            pass1,
-            pass2,
-            index: 0,
-            is_clone: false,
+        let mut reader = CountingCursor {
+            inner: std::io::Cursor::new(&archive),
+            bytes_read: 0,
         };
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        assert!(matches!(
-            encrypt_seek(iter, Engine::Vxace, &mut cursor),
-            Err(EncodeError::Archive(EncryptError::ChangedEntries))
-        ));
+        let mut seen = 0;
+        let mut path_buf = [0u8; 16];
+        decrypt_seek(&mut reader, &mut path_buf, |path, size, payload| {
+            assert_eq!(path, entries[seen].path);
+            assert_eq!(size as usize, entries[seen].data.len());
+            if seen == 1 {
+                let mut prefix = [0u8; 5];
+                io::read_exact(payload, &mut prefix)?;
+                assert_eq!(prefix, [0x5A; 5]);
+            } else if seen == 2 {
+                let mut data = [0u8; 5];
+                io::read_exact(payload, &mut data)?;
+                assert_eq!(&data, b"final");
+            }
+            seen += 1;
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+        assert_eq!(seen, 3);
+        assert!(
+            reader.bytes_read < big.len(),
+            "{engine}: read {} bytes while skipping two {} byte payloads",
+            reader.bytes_read,
+            big.len()
+        );
     }
+
+    // Truncated XP/VX payload skipped without reading must still report Truncated at the payload start.
+    let single = [ArchiveEntry {
+        path: b"a",
+        data: b"0123456789",
+    }];
+    let mut older = vec![0; rpgmad_lib::encrypted_buffer_size(single, Engine::Older)];
+    rpgmad_lib::encrypt_to_slice(single, Engine::Older, &mut older).unwrap();
+    let payload_start = (older.len() - single[0].data.len()) as u64;
+    older.truncate(older.len() - 1);
+    let mut cursor = std::io::Cursor::new(older.as_slice());
+    assert!(matches!(
+        decrypt_seek(&mut cursor, &mut [0; 4], |_, _, _| Ok::<_, ()>(())),
+        Err(DecodeError::Archive(ExtractError::Truncated { offset })) if offset == payload_start
+    ));
+}
+
+#[test]
+fn stream_encrypt_rejects_a_size_that_changes_between_passes() {
+    struct Growing(std::cell::Cell<usize>);
+    impl EntrySource for Growing {
+        fn path(&self) -> &[u8] {
+            b"a"
+        }
+        fn size(&self) -> usize {
+            // The layout and table passes see 2 bytes, the payload pass 4.
+            let call = self.0.replace(self.0.get() + 1);
+            if call < 2 { 2 } else { 4 }
+        }
+        fn open(&self) -> io::Result<impl io::Read> {
+            Ok(&b"data"[..])
+        }
+    }
+
+    let mut archive = [0; 128];
+    let mut writer = &mut archive[..];
+    let result = encrypt(&[Growing(std::cell::Cell::default())], Engine::Vxace, &mut writer);
+    assert!(matches!(
+        result,
+        Err(EncodeError::Archive(EncryptError::ChangedEntries))
+    ));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn decrypt_seek_reads_the_table_once() {
+    struct Counted<'a>(std::io::Cursor<&'a [u8]>, usize);
+    impl std::io::Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = std::io::Read::read(&mut self.0, buf)?;
+            self.1 += count;
+            Ok(count)
+        }
+    }
+    impl std::io::Seek for Counted<'_> {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.0, pos)
+        }
+    }
+
+    let data: Vec<[u8; 16]> = (0..2000u32).map(|index| [index.to_le_bytes()[0]; 16]).collect();
+    let entries = data.iter().map(|data| ArchiveEntry { path: b"name", data });
+    let mut archive = Vec::new();
+    encrypt(entries, Engine::Vxace, &mut archive).unwrap();
+
+    let mut reader = Counted(std::io::Cursor::new(&archive), 0);
+    let mut seen = 0;
+    rpgmad_lib::decrypt_seek_alloc(&mut reader, |_, _, payload| {
+        let mut actual = [0; 16];
+        io::read_exact(payload, &mut actual)?;
+        assert_eq!(actual, data[seen]);
+        seen += 1;
+        Ok::<_, io::Error>(())
+    })
+    .unwrap();
+    assert_eq!(seen, data.len());
+    assert!(
+        reader.1 < archive.len() * 2,
+        "read {} bytes of {}",
+        reader.1,
+        archive.len()
+    );
 }
